@@ -24,7 +24,7 @@ from wsprrypi_qualification.pico_time import (
     submission,
     validate_time_evidence,
 )
-from wsprrypi_qualification.pico_wire import ManagementClient, PicoWireError, WtpClient, loads
+from wsprrypi_qualification.pico_wire import ManagementClient, PicoWireError, loads
 
 EPOCH = 1786449600000000000
 
@@ -132,7 +132,7 @@ class Management:
         self.sequence += 1
         s = make_snapshot()
         if self.peer is not None:
-            s["status"]["job"] = self.peer.request("STATUS", {})
+            s["status"]["job"] = self.peer.get("status", "status")["job"]
             for field in ("owner_id", "job_id", "state", "boot_id", "output_active"):
                 s["status"]["standalone"][field] = s["status"]["job"][field]
             self.running_samples += s["status"]["job"]["state"] == "running"
@@ -335,7 +335,7 @@ def test_adapter_refuses_foreign_owner_before_any_time_submission(tmp_path):
     adapter = object.__new__(PicoLiveAdapter)
     adapter.time_refresh = refresh
     adapter.management = client
-    adapter._wtp = None
+    adapter.observed_owner = None
     adapter.audit = SimpleNamespace(cleaning_up=False)
     original = client.get
 
@@ -359,7 +359,8 @@ def test_refresh_accepts_only_the_matching_owned_output_projection(tmp_path, mis
     adapter = object.__new__(PicoLiveAdapter)
     adapter.time_refresh = refresh
     adapter.management = client
-    adapter._wtp = SimpleNamespace(owner_id="c" * 32)
+    adapter.observed_owner = "c" * 32
+    adapter.observed_job = "d" * 32
     adapter.audit = SimpleNamespace(cleaning_up=False)
     status = make_snapshot()["status"]
     for projection in (status["job"], status["standalone"]):
@@ -413,14 +414,12 @@ def test_rehashed_clock_evidence_cannot_hide_contradictions(tmp_path, change):
 
 
 def test_actual_production_usb_time_endpoint(tmp_path):
-    from tests.unit.test_pico_wire import EndpointStream
     from wsprrypi_qualification.pico_audit import AuditedStream, WireAudit, validate_wire_audit
 
     build = os.environ.get("WSPQ_PICO_TEST_BUILD")
     if build is None:
         pytest.skip("Explicit hardware-free production USB build required")
     stream = ProcessStream(Path(build) / "usb_management_driver")
-    peer_stream = EndpointStream(Path(build) / "endpoint_driver")
     audit = WireAudit(tmp_path / "wire.jsonl")
 
     class RealClock:
@@ -440,13 +439,8 @@ def test_actual_production_usb_time_endpoint(tmp_path):
         outcome = json.loads((tmp_path / "time.jsonl").read_text().splitlines()[-1])["response"]
         assert outcome["accepted"] and outcome["source"] == "controller"
         assert client.get("status", "status")["standalone"]["clock_state"] == "synchronized"
-        peer = WtpClient(AuditedStream(peer_stream, audit, "wtp"))
-        peer.request(
-            "HELLO", dict(versions=["WTP/1"], client_name="time-audit", client_version="1")
-        )
     finally:
         stream.close()
-        peer_stream.close()
         audit.close()
     validate_wire_audit(
         tmp_path / "wire.jsonl",
@@ -482,139 +476,61 @@ def test_native_wspr_transactions_refresh_across_multiple_expiry_windows(
 ):
     from tests.support import pico_governance as fixture
     from wsprrypi_qualification.pico_campaign import compose_pico_campaign
-    from wsprrypi_qualification.wtp_control import WtpControlError, run_transaction
+    from wsprrypi_qualification.pico_schedule import next_occurrence, occurrence_id
 
-    source = os.environ.get("WSPQ_PICO_SOURCE")
     compiler = os.environ.get("WSPQ_PICO_COMPILER")
-    native = os.environ.get("WSPQ_PICO_GOVERNANCE_BUILD")
-    if not all([source, compiler, native]):
-        pytest.skip("Explicit source/compiler/native endpoint build required")
-
-    class FastStream(fixture.EndpointStream):
-        def read(self, maximum, deadline):
-            if not self.pending:
-                self.clock.advance(min(1, max(0, deadline - self.clock.monotonic())))
-            if not self.pending:
-                raise TimeoutError("Simulated event poll")
-            data = bytes(self.pending[:maximum])
-            del self.pending[:maximum]
-            return data
-
+    if not compiler:
+        pytest.skip("Selected native Pico build required")
     clock = fixture.Clock()
-    monkeypatch.setattr(pico_wire, "time", clock)
-    stream = FastStream(Path(native) / "wspq-pico-governance", tmp_path, clock)
+    stream = fixture.EndpointStream(
+        fixture.binary_path(Path(compiler).parent, "wspq-pico-governance"),
+        tmp_path,
+        clock,
+        arguments=("wspr",),
+    )
+    client = Management(clock)
+    peer = ManagementClient(stream, fixture.configuration()["pico"]["device_id"])
     try:
-        peer = WtpClient(stream)
-        negotiated = peer.request(
-            "HELLO", dict(versions=["WTP/1"], client_name="time-test", client_version="1")
-        )
-        config = fixture.configuration()
-        config["pico_source"] = source
-        plan = compose_pico_campaign(config, Path(compiler), modes=("wspr",))
-        job = plan["modes"][0]["jobs"][0]
-        client = Management(clock)
+        peer.connect()
+        client.hello = peer.hello
         client.peer = peer
+        clock.advance(0)
+        row = compose_pico_campaign(fixture.configuration(), Path(compiler), modes=("wspr",))[
+            "modes"
+        ][0]
+        planned = peer.operations()
+        start = next_occurrence(planned, client.hello["target"], row["specification"])
+        adapter = object.__new__(PicoLiveAdapter)
+        adapter.observed_job = occurrence_id("wspr", start)
+        adapter.observed_owner = "e" * 32
+        adapter.management = client
+        adapter.audit = SimpleNamespace(cleaning_up=False)
         refresh = ControllerTimeRefresh(
             client,
             tmp_path / "time.jsonl",
             Host(clock, fail_after=65 if failure == "host" else None),
             monotonic=clock.monotonic,
         )
-        adapter = object.__new__(PicoLiveAdapter)
         adapter.time_refresh = refresh
-        adapter.management = client
-        adapter._wtp = peer
-        adapter.audit = SimpleNamespace(cleaning_up=False)
+        end = start + int(row["jobs"][0]["total_duration_ns"])
 
-        def ready():
-            if failure == "cancel" and clock.monotonic() > 45:
-                raise InterruptedError("Cancellation during WSPR")
-            adapter._service_time()
-            assert client.last is not None and clock.monotonic() - client.last < 90
+        def follow():
+            while clock.time_ns() <= end:
+                if failure == "cancel" and clock.monotonic() > 45:
+                    raise InterruptedError("Cancellation during WSPR")
+                adapter._service_time()
+                assert clock.monotonic() - client.last < 90
+                clock.advance(1)
 
-        def inactive():
-            return peer.request("STATUS", {})
-
-        adapter._service_time()
-        for _ in range(3 if failure is None else 1):
-            args = dict(
-                device_id=negotiated["device_id"],
-                start_utc_ns=clock.time_ns() + 5_000_000_000,
-                before_arm=lambda: {},
-                receiver_ready=ready,
-                verify_inactive=inactive,
-                wall_ns=clock.time_ns,
-                monotonic=clock.monotonic,
-                expected_boot_id="b" * 32,
-                maximum_duration_ns=110_592_000_000,
-                maximum_start_uncertainty_ns=20_000_000,
-            )
+        try:
             if failure is None:
-                result = run_transaction(peer, job, **args)
-                assert result["completed"] and result["cleanup_verified"]
+                follow()
+                assert client.running_samples > 0 and refresh.sequence >= 4
             else:
-                with pytest.raises(WtpControlError) as caught:
-                    run_transaction(peer, job, **args)
-                assert caught.value.evidence["cleanup_verified"]
-        refresh.close()
-        state = peer.request("STATUS", {})
-        assert state["owner_id"] is None and state["output_active"] is False
-        arms = [x for x in stream.requests if x["op"] == "ARM"]
-        assert len(arms) == (3 if failure is None else 1)
-        if failure is None:
-            assert clock.monotonic() > 330 and refresh.sequence >= 11
-            assert client.running_samples > 0  # Native output is deliberately hardware-inhibited.
+                with pytest.raises(InterruptedError if failure == "cancel" else PicoWireError):
+                    follow()
+        finally:
+            refresh.close()
+        assert all(r.get("method") in (None, "GET") for r in stream.requests)
     finally:
         stream.close()
-
-
-def test_nested_carrier_cleanup_does_not_disable_parent_wspr_clock_refresh(tmp_path, monkeypatch):
-    from tests.support import pico_governance as fixture
-
-    source = os.environ.get("WSPQ_PICO_SOURCE")
-    native = os.environ.get("WSPQ_PICO_GOVERNANCE_BUILD")
-    wsprd = os.environ.get("WSPQ_SMOKE_WSPRD")
-    if not all((source, native, wsprd)):
-        pytest.skip("Explicit native endpoint/compiler and offline decoder required")
-    original_observe = PicoLiveAdapter.observe
-    original_snapshot = fixture.Adapter.snapshot
-    observed = []
-
-    def snapshot(adapter, **kwargs):
-        adapter._service_time()
-        value = original_snapshot(adapter, **kwargs)
-        refresh = adapter.time_refresh
-        if refresh.last is None or adapter.capture.clock.monotonic() - refresh.last >= 90:
-            value["ntp-observations"]["active_source"] = "none"
-            value["status"]["standalone"]["clock_state"] = "unsynchronized"
-        return value
-
-    def observe(adapter, *args, **kwargs):
-        outer = not hasattr(adapter, "time_refresh")
-        if outer:
-            clock = adapter.capture.clock
-            client = Management(clock)
-            client.peer = adapter.wtp
-            adapter.management = client
-            adapter.time_refresh = ControllerTimeRefresh(
-                client, tmp_path / "clock.jsonl", Host(clock), monotonic=clock.monotonic
-            )
-            observed.append(adapter)
-        try:
-            return original_observe(adapter, *args, **kwargs)
-        finally:
-            if outer:
-                adapter.time_refresh.close()
-
-    monkeypatch.setattr(fixture.Adapter, "observe", observe)
-    monkeypatch.setattr(fixture.Adapter, "snapshot", snapshot)
-    receipt = fixture.run_case(
-        Path(source), Path(native), Path(wsprd), tmp_path / "nested campaign", "wspr"
-    )
-    assert receipt["error"] is None, receipt["error"]
-    assert receipt["result"]["outcome"] == "passed"
-    assert receipt["receiver_cleanup_failed"] is False
-    assert observed[0].time_refresh.sequence >= 6
-    assert receipt["simulated_seconds"] > 220
-    requests = json.loads((tmp_path / "nested campaign/requests.json").read_text())
-    assert sum(row["op"] == "ARM" for row in requests) == 2  # Carrier plus full WSPR.

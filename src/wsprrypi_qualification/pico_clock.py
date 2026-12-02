@@ -1,85 +1,67 @@
-"""GPS acquisition diagnostics and independently evidenced WTP clock authority.
-
-No new freshness or uncertainty limit is imposed: WTP capabilities and the
-actual ARM request govern the clock. Original source age is never renewed.
-"""
+"""Native scheduler UTC observations and source evidence for a bound occurrence."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from wsprrypi_qualification.offline import validate_document
-from wsprrypi_qualification.pico_wire import PicoWireError, validate_contract, validate_diagnostic
+from wsprrypi_qualification.pico_wire import (
+    PicoWireError,
+    validate_contract,
+    validate_diagnostic,
+    wire_uint64,
+)
 
-CLOCK_POLICY = {"version": 1, "authority": "wtp-clock", "acquisition": "diagnostic"}
+CLOCK_POLICY = {"version": 1, "authority": "native-execution-clock", "acquisition": "diagnostic"}
 
 
 def uses_holdover(plan: dict[str, Any]) -> bool:
     return plan.get("gps_clock_admission") == CLOCK_POLICY
 
 
-def check_clock(
-    clock: dict[str, Any], capabilities: dict[str, Any], maximum_uncertainty: int
+def validate_native_clock(
+    accepted: dict[str, Any], before: dict[str, Any], after: dict[str, Any]
 ) -> None:
-    """Apply advertised WTP clock/holdover rules without changing their limits."""
-    validate_contract(clock, "wtp", "clock")
-    validate_contract(capabilities, "wtp", "capsResponse")
-    age = int(clock["sync_age_ns"])
+    """Check the accepted native job clock and its bracketing source observations."""
+    capabilities = before["capabilities"]["execution"]
+    validate_contract(capabilities, "control", "native-execution")
+    if capabilities != after["capabilities"]["execution"]:
+        raise PicoWireError("Native clock policy changed during observed execution")
+    clock = accepted["standalone"]
+    target = before["target"]
     if (
-        clock["state"] == "unsynchronized"
-        or int(clock["utc_now_ns"]) == 0
-        or age > int(clock["monotonic_now_ns"])
+        after["target"] != target
+        or accepted["target"] != target
+        or clock["boot_id"] != target["boot_id"]
+        or accepted["job"]["state"] not in {"armed", "running"}
+        or accepted["job"]["job_id"] != after["status"]["job"]["job_id"]
+    ):
+        raise PicoWireError("Native clock observation is not bound to the accepted job")
+    age = wire_uint64(clock["sync_age_ns"])
+    if (
+        clock["clock_state"] not in {"synchronized", "holdover"}
+        or not wire_uint64(clock["utc_now_ns"])
+        or age > wire_uint64(clock["monotonic_now_ns"])
         or (
-            clock["state"] == "holdover"
+            clock["clock_state"] == "holdover"
             and (
-                int(capabilities["maximum_holdover_age_ns"]) == 0
+                not int(capabilities["maximum_holdover_age_ns"])
                 or age > int(capabilities["maximum_holdover_age_ns"])
             )
         )
     ):
-        raise PicoWireError("Pico clock has no usable synchronized/holdover authority")
-    if int(clock["uncertainty_ns"]) > min(
-        maximum_uncertainty, int(capabilities["maximum_arm_uncertainty_ns"])
-    ):
-        raise PicoWireError("Pico clock exceeds the actual ARM uncertainty limit")
-    if clock["leap"] == "unknown":
-        raise PicoWireError("Pico clock leap state is unknown")
-
-
-def validate_clock_admission(
-    evidence: dict[str, Any], snapshot: dict[str, Any], transaction: dict[str, Any]
-) -> None:
-    """Validate a retained clock decision; wire correlation is checked separately."""
-    validate_document(evidence, "pico-clock-admission.schema.json")
-    target = snapshot["target"]
-    if evidence["target"] != target or evidence["job_id"] != transaction["job"]["job_id"]:
-        raise PicoWireError("Clock admission belongs to another job/boot")
-    if (
-        transaction["hello"]["boot_id"] != target["boot_id"]
-        or transaction["hello"]["device_id"] != target["device_id"]
-    ):
-        raise PicoWireError("Clock admission WTP/management identity differs")
-    for source in (evidence["source_before"], evidence["source_after"]):
+        raise PicoWireError("Native clock has no usable synchronized/holdover authority")
+    if wire_uint64(clock["uncertainty_ns"]) > int(capabilities["maximum_arm_uncertainty_ns"]):
+        raise PicoWireError("Native clock uncertainty exceeds its admission limit")
+    for snapshot in (before, after):
+        source = snapshot["ntp-observations"]
         validate_diagnostic(source)
         if (
-            source["schema"] != "ntp-observations"
-            or source["target"] != target
+            source["target"] != target
             or source["active_source"] != "gps"
             or source["source_disagreement"]
         ):
-            raise PicoWireError("Clock admission lacks consistent GPS source authority")
-    if int(evidence["source_after"]["clock_generation"]) < int(
-        evidence["source_before"]["clock_generation"]
+            raise PicoWireError("Native clock observation lacks a consistent GPS source")
+    if int(after["ntp-observations"]["clock_generation"]) < int(
+        before["ntp-observations"]["clock_generation"]
     ):
         raise PicoWireError("Clock model generation moved backward")
-    if evidence["source_before"] != snapshot["ntp-observations"]:
-        raise PicoWireError("Clock source bracket differs from prepared resources")
-    if int(evidence["completed_monotonic_ns"]) < int(evidence["started_monotonic_ns"]):
-        raise PicoWireError("Clock collection interval moved backward")
-    caps = snapshot["capabilities"]["wtp"]
-    if evidence["capabilities"] != caps:
-        raise PicoWireError("Clock admission capabilities differ from prepared resources")
-    limit = int(evidence["maximum_start_uncertainty_ns"])
-    check_clock(evidence["clock"], caps, limit)
-    if "arm" in transaction:
-        check_clock(transaction["arm"]["clock"], caps, limit)

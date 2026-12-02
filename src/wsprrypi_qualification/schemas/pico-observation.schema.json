@@ -131,7 +131,7 @@
                   "type": "boolean"
                 },
                 "first_start_utc_ns": {
-                  "$ref": "pico-wtp.schema.json#/$defs/u64"
+                  "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                 },
                 "period_s": {
                   "type": "integer",
@@ -166,7 +166,7 @@
                       ]
                     },
                     "frequency_nhz": {
-                      "$ref": "pico-wtp.schema.json#/$defs/u64"
+                      "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                     },
                     "allow_frequency_adjustment": {
                       "type": "boolean"
@@ -175,7 +175,7 @@
                       "type": "string"
                     },
                     "space_frequency_nhz": {
-                      "$ref": "pico-wtp.schema.json#/$defs/u64"
+                      "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                     },
                     "timing": {
                       "type": "object",
@@ -189,19 +189,19 @@
                       ],
                       "properties": {
                         "dot_ns": {
-                          "$ref": "pico-wtp.schema.json#/$defs/u64"
+                          "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                         },
                         "dash_ns": {
-                          "$ref": "pico-wtp.schema.json#/$defs/u64"
+                          "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                         },
                         "intra_gap_ns": {
-                          "$ref": "pico-wtp.schema.json#/$defs/u64"
+                          "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                         },
                         "character_gap_ns": {
-                          "$ref": "pico-wtp.schema.json#/$defs/u64"
+                          "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                         },
                         "word_gap_ns": {
-                          "$ref": "pico-wtp.schema.json#/$defs/u64"
+                          "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                         }
                       }
                     },
@@ -211,7 +211,7 @@
                       "maximum": 512
                     },
                     "repeat_gap_ns": {
-                      "$ref": "pico-wtp.schema.json#/$defs/u64"
+                      "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                     }
                   }
                 }
@@ -251,7 +251,7 @@
               "type": "null"
             },
             {
-              "$ref": "pico-wtp.schema.json#/$defs/u64"
+              "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
             }
           ]
         },
@@ -261,7 +261,7 @@
               "type": "null"
             },
             {
-              "$ref": "pico-wtp.schema.json#/$defs/u64"
+              "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
             }
           ]
         },
@@ -271,7 +271,7 @@
               "type": "null"
             },
             {
-              "$ref": "pico-wtp.schema.json#/$defs/id"
+              "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/id"
             }
           ]
         },
@@ -296,7 +296,7 @@
               "type": "null"
             },
             {
-              "$ref": "pico-wtp.schema.json#/$defs/error"
+              "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/error"
             }
           ]
         }

@@ -41,7 +41,7 @@
   "pending_restart": false,
   "physically_qualified": true,
   "qualification": {
-    "profile_id": "qrp-labs-rev6-25mhz-clk0-8ma",
+    "profile_id": "qrp-labs-rev6-25mhz-clk0",
     "system_clock_hz": 138000000,
     "i2c_pair": 1
   },

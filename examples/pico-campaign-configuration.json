@@ -10,7 +10,6 @@
     "device_id": "1a528102027ce5a44fcb0b2d85b5e9e9",
     "engine": "pio-dma-gp2",
     "management_port": "management-role-4",
-    "wtp_port": "wtp-role-2",
     "gps_enabled": false,
     "utc_source": "sntp",
     "automatic_correction": false,

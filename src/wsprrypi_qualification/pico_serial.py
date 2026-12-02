@@ -121,7 +121,7 @@ class SerialStream:
 
 
 class PicoUsb:
-    """Own both separate CDC roles under the shared installer/runtime lock."""
+    """Bind the management CDC role under the shared installer/runtime lock."""
 
     def __init__(self, plan: dict[str, Any], cancellation: threading.Event) -> None:
         require_supported_platform()
@@ -141,14 +141,10 @@ class PicoUsb:
         target = plan["configuration"]["pico"]
         self.installer = installer
         self.target = target
-        self.wtp: SerialStream | None = None
         try:
             self.stack.enter_context(installer.device_lock(target["serial"]))
             self.identity = installer.selected(target["serial"], "application")
-            if (
-                self.identity["ports"].get("2") != target["wtp_port"]
-                or self.identity["ports"].get("4") != target["management_port"]
-            ):
+            if self.identity["ports"].get("4") != target["management_port"]:
                 raise PicoWireError("Physical Pico CDC role/port binding changed")
             self.management = SerialStream(target["management_port"], cancellation)
             self.stack.callback(self.management.close)
@@ -167,25 +163,9 @@ class PicoUsb:
     def close(self) -> None:
         self.stack.close()
 
-    def open_wtp(self, cancellation: threading.Event) -> SerialStream:
-        if self.wtp is not None:
-            raise PicoWireError("Pico WTP role already opened")
-        current = self.installer.selected(
-            self.target["serial"], "application", self.identity["parent"]
-        )
-        if current != self.identity:
-            raise PicoWireError("Physical Pico topology changed after management admission")
-        self.wtp = SerialStream(self.target["wtp_port"], cancellation)
-        self.stack.callback(self.wtp.close)
-        return self.wtp
-
     def begin_cleanup(self) -> None:
-        # User cancellation stops work, not the supported ABORT/readback path.
+        # User cancellation stops work, not the finite tone stop and status readback.
         self.management.cancellation = threading.Event()
-        if self.wtp is not None:
-            self.wtp.cancellation = threading.Event()
 
     def begin_operations(self, cancellation: threading.Event) -> None:
         self.management.cancellation = cancellation
-        if self.wtp is not None:
-            self.wtp.cancellation = cancellation

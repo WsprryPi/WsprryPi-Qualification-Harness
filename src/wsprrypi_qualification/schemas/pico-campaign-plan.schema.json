@@ -45,8 +45,7 @@
           "mode",
           "specification",
           "jobs",
-          "independent_observations",
-          "carrier_job"
+          "independent_observations"
         ],
         "properties": {
           "mode": {
@@ -77,19 +76,19 @@
                     "const": "tone"
                   },
                   "job_id": {
-                    "$ref": "pico-wtp.schema.json#/$defs/id"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/id"
                   },
                   "frequency_nhz": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "allow_frequency_adjustment": {
                     "type": "boolean"
                   },
                   "duration_ns": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "off_ns": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "cycles": {
                     "const": 3
@@ -113,10 +112,10 @@
                     "const": "wspr"
                   },
                   "job_id": {
-                    "$ref": "pico-wtp.schema.json#/$defs/id"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/id"
                   },
                   "frequency_nhz": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "allow_frequency_adjustment": {
                     "type": "boolean"
@@ -157,10 +156,10 @@
                     ]
                   },
                   "job_id": {
-                    "$ref": "pico-wtp.schema.json#/$defs/id"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/id"
                   },
                   "frequency_nhz": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "allow_frequency_adjustment": {
                     "type": "boolean"
@@ -169,7 +168,7 @@
                     "type": "string"
                   },
                   "space_frequency_nhz": {
-                    "$ref": "pico-wtp.schema.json#/$defs/u64"
+                    "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                   },
                   "timing": {
                     "type": "object",
@@ -183,19 +182,19 @@
                     ],
                     "properties": {
                       "dot_ns": {
-                        "$ref": "pico-wtp.schema.json#/$defs/u64"
+                        "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                       },
                       "dash_ns": {
-                        "$ref": "pico-wtp.schema.json#/$defs/u64"
+                        "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                       },
                       "intra_gap_ns": {
-                        "$ref": "pico-wtp.schema.json#/$defs/u64"
+                        "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                       },
                       "character_gap_ns": {
-                        "$ref": "pico-wtp.schema.json#/$defs/u64"
+                        "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                       },
                       "word_gap_ns": {
-                        "$ref": "pico-wtp.schema.json#/$defs/u64"
+                        "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
                       }
                     }
                   },
@@ -214,21 +213,11 @@
             "minItems": 1,
             "maxItems": 2,
             "items": {
-              "$ref": "pico-wtp.schema.json#/$defs/job"
+              "$ref": "pico-compiler-output.schema.json#/$defs/job"
             }
           },
           "independent_observations": {
             "const": 3
-          },
-          "carrier_job": {
-            "anyOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "pico-wtp.schema.json#/$defs/job"
-              }
-            ]
           }
         },
         "allOf": [
@@ -257,9 +246,6 @@
                       }
                     }
                   }
-                },
-                "carrier_job": {
-                  "const": null
                 }
               }
             }
@@ -289,20 +275,6 @@
                       }
                     }
                   }
-                },
-                "carrier_job": {
-                  "allOf": [
-                    {
-                      "$ref": "pico-wtp.schema.json#/$defs/job"
-                    },
-                    {
-                      "properties": {
-                        "mode": {
-                          "const": "tone"
-                        }
-                      }
-                    }
-                  ]
                 }
               }
             }
@@ -332,9 +304,6 @@
                       }
                     }
                   }
-                },
-                "carrier_job": {
-                  "const": null
                 }
               }
             }
@@ -364,9 +333,6 @@
                       }
                     }
                   }
-                },
-                "carrier_job": {
-                  "const": null
                 }
               }
             }
@@ -396,9 +362,6 @@
                       }
                     }
                   }
-                },
-                "carrier_job": {
-                  "const": null
                 }
               }
             }
@@ -450,7 +413,7 @@
     "gps_clock_admission": {
       "const": {
         "version": 1,
-        "authority": "wtp-clock",
+        "authority": "native-execution-clock",
         "acquisition": "diagnostic"
       }
     }

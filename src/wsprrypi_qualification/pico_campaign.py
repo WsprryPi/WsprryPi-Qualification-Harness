@@ -22,6 +22,7 @@ from typing import Any
 from wsprrypi_qualification.cw_reference import generate_expected_events
 from wsprrypi_qualification.offline import artifact, validate_document
 from wsprrypi_qualification.pico_clock import CLOCK_POLICY, uses_holdover
+from wsprrypi_qualification.pico_event_plan import job_digest, validate_event_job
 from wsprrypi_qualification.pico_time import TIME_POLICY
 from wsprrypi_qualification.pico_wire import (
     PicoWireError,
@@ -30,7 +31,6 @@ from wsprrypi_qualification.pico_wire import (
     validate_diagnostic,
 )
 from wsprrypi_qualification.receiver_calibration import compose_binding, disabled_binding
-from wsprrypi_qualification.wtp_control import job_digest, validate_event_job
 
 MODE_ORDER = ("tone", "wspr", "qrss", "fskcw", "dfcw")
 
@@ -67,8 +67,6 @@ def validate_configuration(config: dict[str, Any]) -> None:
         != target["device_id"]
     ):
         raise PicoWireError("Pico serial/device binding differs")
-    if target["management_port"] == target["wtp_port"]:
-        raise PicoWireError("WTP and management must select separate CDC roles")
     if target["gps_enabled"] != (target["utc_source"] == "gps") or (
         target["automatic_correction"] and not target["gps_enabled"]
     ):
@@ -112,7 +110,8 @@ def compiler_input(config: dict[str, Any], mode: str) -> dict[str, Any]:
         value.update(
             message=protocol["message"],
             space_frequency_nhz=ns(
-                Decimal(protocol["frequency_hz"]) - Decimal(str(protocol["shift_hz"]))
+                Decimal(protocol["frequency_hz"])
+                + (1 if dfcw else -1) * Decimal(str(protocol["shift_hz"]))
             )
             if mode != "qrss"
             else "0",
@@ -139,11 +138,10 @@ def compose_pico_campaign(
     identity = artifact(compiler)
     config = copy.deepcopy(configuration)
     source = Path(config["pico_source"]).resolve(strict=True)
-    for name in ("control", "wtp"):
-        if (source / "engineering/protocol" / f"{name}-1.schema.json").read_bytes() != files(
-            "wsprrypi_qualification.schemas"
-        ).joinpath(f"pico-{name}.schema.json").read_bytes():
-            raise PicoWireError("Selected Pico contract differs from the current Harness contract")
+    if (source / "engineering/protocol/control-1.schema.json").read_bytes() != files(
+        "wsprrypi_qualification.schemas"
+    ).joinpath("pico-control.schema.json").read_bytes():
+        raise PicoWireError("Selected Pico contract differs from the current Harness contract")
     if (source / "engineering/protocol/network-diagnostics.schema.json").read_bytes() != files(
         "wsprrypi_qualification.schemas"
     ).joinpath("pico-network-diagnostics.schema.json").read_bytes():
@@ -164,9 +162,8 @@ def compose_pico_campaign(
     )
     rows = []
     revision = None
-    carrier_job = None
     for mode in MODE_ORDER:
-        if mode not in modes and not (mode == "tone" and "wspr" in modes):
+        if mode not in modes:
             continue
         specification = compiler_input(config, mode)
         result = subprocess.run(
@@ -205,20 +202,14 @@ def compose_pico_campaign(
         revision = value["source_revision"]
         for job in value["jobs"]:
             validate_event_job(job, maximum_duration_ns=3_600_000_000_000)
-            validate_contract(job, "wtp", "job")
             if job["mode"] != mode:
                 raise PicoWireError("Compiler returned a different mode")
-        if mode == "tone":
-            carrier_job = copy.deepcopy(value["jobs"][0])
-        if mode not in modes:
-            continue
         rows.append(
             dict(
                 mode=mode,
                 specification=specification,
                 jobs=value["jobs"],
                 independent_observations=3,
-                carrier_job=carrier_job if mode == "wspr" else None,
             )
         )
     if artifact(compiler) != identity:
@@ -266,29 +257,17 @@ def validate_pico_plan(plan: dict[str, Any]) -> None:
         for job in row["jobs"]:
             validate_event_job(job, maximum_duration_ns=3_600_000_000_000)
         if row["mode"] == "wspr":
-            carrier = row["carrier_job"]
-            if carrier is None or carrier["mode"] != "tone":
-                raise PicoWireError("WSPR carrier gate is missing or has the wrong mode")
-            carrier_plan = dict(plan)
-            carrier_spec = compiler_input(plan["configuration"], "tone")
-            carrier_spec["job_id"] = carrier["job_id"]
-            carrier_plan["modes"] = [
-                dict(
-                    mode="tone",
-                    specification=carrier_spec,
-                    jobs=[carrier],
-                    independent_observations=3,
-                    carrier_job=None,
-                )
-            ]
-            validate_pico_plan(carrier_plan)
             for job in row["jobs"]:
                 if len(job["events"]) != 162 or job["total_duration_ns"] != "110592000000":
                     raise PicoWireError("WSPR requires its complete 162-symbol production frame")
                 for index, event in enumerate(job["events"]):
                     begin = (index * 8192 * 1_000_000_000 + 6000) // 12000
                     end = ((index + 1) * 8192 * 1_000_000_000 + 6000) // 12000
-                    delta = int(event.get("frequency_nhz", "0")) - int(expected["frequency_nhz"])
+                    delta = (
+                        int(event.get("frequency_nhz", "0"))
+                        - int(expected["frequency_nhz"])
+                        + 2_197_265_625
+                    )
                     if (
                         not event["rf_on"]
                         or int(event["offset_ns"]) != begin
@@ -392,17 +371,24 @@ def check_admission(
     if status["job"]["output_active"] or status["standalone"]["output_active"]:
         raise PicoWireError("Pico output inactivity is unverified")
     saved = snapshot["config"]["config"]
-    if saved is None or saved["enabled"] or saved["schedules"]:
-        raise PicoWireError("Standalone schedules must be explicitly disabled before a campaign")
+    if saved is None:
+        raise PicoWireError("Native station configuration is unavailable")
     messages = snapshot["message-schedule"]
+    modes = {row["mode"] for row in plan["modes"]}
+    if saved["enabled"] and "wspr" not in modes:
+        raise PicoWireError("Enabled WSPR schedule is outside the requested modes")
+    if messages["pause_pending"] or messages["state"] in {
+        "pausing",
+        "unavailable",
+        "recovery_required",
+    }:
+        raise PicoWireError("Keyed-message schedule has an unresolved transition")
     if (
-        (messages["saved"] is not None and messages["saved"]["enabled"])
-        or messages["pause_pending"]
-        or messages["next_start_utc_ns"] is not None
-        or messages["state"] not in {"not_configured", "paused"}
-        or (not owned and not messages["writable"])
+        messages["saved"]
+        and messages["saved"]["enabled"]
+        and messages["saved"]["message"]["mode"] not in modes
     ):
-        raise PicoWireError("Keyed-message schedule is enabled, queued, or unresolved")
+        raise PicoWireError("Enabled keyed schedule is outside the requested modes")
     if snapshot["revision"] != expected["configuration_revision"]:
         raise PicoWireError("Pico configuration revision changed")
     hardware = snapshot["hardware"]
@@ -422,16 +408,12 @@ def check_admission(
     if (
         hardware["execution_engine"] != expected["engine"]
         or status["standalone"]["engine"] != expected["engine"]
-        or snapshot["capabilities"]["wtp"]["engine"] != expected["engine"]
+        or snapshot["capabilities"]["execution"]["engine"] != expected["engine"]
     ):
         raise PicoWireError("Selected Pico engine is not active")
     if status["standalone"]["reboot_required"] or not status["standalone"]["storage_healthy"]:
         raise PicoWireError("Pico requires a verified setup before testing")
-    if (
-        status["standalone"]["enabled"]
-        or status["standalone"]["schedules"]
-        or (not owned and status["standalone"]["suspended"])
-    ):
+    if status["standalone"]["suspended"]:
         raise PicoWireError("Standalone execution or a suspension/maintenance hold is unresolved")
     gps = snapshot["gps"]
     active = gps["boot_active"]
@@ -443,7 +425,7 @@ def check_admission(
         raise PicoWireError("UTC source missing, mismatched, or conflicting")
     holdover = uses_holdover(plan)
     clock = status["standalone"]
-    maximum_age = int(snapshot["capabilities"]["wtp"]["maximum_holdover_age_ns"])
+    maximum_age = int(snapshot["capabilities"]["execution"]["maximum_holdover_age_ns"])
     if (
         clock["clock_state"] not in {"synchronized", "holdover"}
         or (
@@ -587,7 +569,7 @@ def cw_analysis_plan(
             dot_seconds=None if tone else p["dot_seconds"],
             repetitions=None if tone else 1,
             primary_frequency_hz=p["frequency_hz"],
-            secondary_frequency_hz=p["frequency_hz"] - p["shift_hz"]
+            secondary_frequency_hz=p["frequency_hz"] + (1 if mode == "dfcw" else -1) * p["shift_hz"]
             if mode in {"fskcw", "dfcw"}
             else None,
             pre_quiet_seconds=pre_quiet_s,
@@ -684,8 +666,8 @@ def check_prepared_correction(
             or owner_id is None
             or status["owner_id"] != owner_id
             or status["boot_id"] != prepared["target"]["boot_id"]
-            or status["state"] != "loaded"
-            or status["output_active"]
+            or status["state"] not in {"loaded", "armed", "running"}
+            or (status["state"] != "running" and status["output_active"])
         ):
             raise PicoWireError("Prepared evidence is not bound to the accepted inactive job")
         if selection["prepared_ppb"] is None:

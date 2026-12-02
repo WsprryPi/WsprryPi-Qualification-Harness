@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import shutil
-import struct
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from wsprrypi_qualification.offline import artifact
-from wsprrypi_qualification.pico_wire import crc32c, encode
 from wsprrypi_qualification.real_capabilities import capability_plan_sha256
 
 DRAFT = Path(__file__).resolve().parents[2] / "scripts/pico_negative_gate.py"
@@ -23,40 +21,6 @@ g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 CAPTURE = RUN = NEGATIVE = None
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Linux adapter POSIX offline tests")
-
-
-def active_wire(raw):
-    rows = [g.loads(line) for line in raw.splitlines()]
-    incoming = [row for row in rows if row["carrier"] == "wtp" and row["phase"] == "read"]
-    # Preserve original transport fragmentation, adjusting only the changed frame's end.
-    original = b"".join(bytes.fromhex(row["data_hex"]) for row in incoming)
-    frames = g._frames(original, "wtp", "in")
-    changes = []
-    old_position = 0
-    encoded = []
-    for frame in frames:
-        old_size = 16 + int.from_bytes(original[old_position + 8 : old_position + 12], "big")
-        old_position += old_size
-        if frame.get("event") == "JOB_STATE" and frame["body"]["state"] == "running":
-            frame["body"]["output_active"] = True
-        payload = encode(frame)
-        block = (
-            b"WTPF\x01\x01\x00\x00" + struct.pack(">II", len(payload), crc32c(payload)) + payload
-        )
-        changes.append((old_position, len(block) - old_size))
-        encoded.append(block)
-    wire = b"".join(encoded)
-    old_position = position = 0
-    for row in incoming:
-        count = len(bytes.fromhex(row["data_hex"]))
-        adjusted = count + sum(
-            delta for end, delta in changes if old_position < end <= old_position + count
-        )
-        row["data_hex"] = wire[position : position + adjusted].hex()
-        position += adjusted
-        old_position += count
-    assert position == len(wire)
-    return b"".join((json.dumps(row) + "\n").encode() for row in rows)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -75,7 +39,6 @@ def generated_inputs(tmp_path_factory):
     assert result["outcome"] == "passed"
     RUN = Path(result["output_directory"])
     (CAPTURE / "plan.json").write_bytes((RUN / "requested-plan.json").read_bytes())
-    (RUN / "usb-io.jsonl").write_bytes(active_wire((RUN / "usb-io.jsonl").read_bytes()))
     result = run_case(
         Path(source), Path(compiler).parent, Path(wsprd), CAPTURE / "cancel", "cancel"
     )
@@ -94,9 +57,8 @@ def running():
 
 
 def clocks(a):
-    arm = next(f for f in a.acks.values() if f["op"] == "ARM")["body"]
     mono = a.running[0]
-    wall = int(arm["start_utc_ns"]) + 10_000_000
+    wall = a.start + 10_000_000
     return mono, wall, wall - mono
 
 
@@ -124,16 +86,6 @@ def test_delayed_running_delivery_does_not_renew_job_interval(running):
     delayed = mono + 10_000_000_000
     running.running = (delayed, running.running[1], running.running[2])
     assert not running.eligible(delayed, wall + 10_000_000_000, offset)
-
-
-def test_host_uncertainty_reduces_lease_deadline(running):
-    mono, wall, offset = clocks(running)
-    claim = next(f["body"] for f in running.acks.values() if f["op"] == "CLAIM")
-    clock = next(f["body"]["clock"] for f in running.acks.values() if f["op"] == "ARM")
-    device_now = int(clock["monotonic_now_ns"]) + wall - int(clock["utc_now_ns"])
-    claim["expires_monotonic_ns"] = str(device_now + 400_000_000)
-    running.host_uncertainty_ns = 200_000_000
-    assert not running.eligible(mono, wall, offset)
 
 
 def test_preparation_roundtrip_with_real_plan_validation(monkeypatch, tmp_path):
@@ -183,38 +135,27 @@ def test_fragmented_replay_matches_full_replay(chunk_size):
     for offset in range(0, len(raw), chunk_size):
         a.feed(raw[offset : offset + chunk_size])
     assert len(a.frames) > 0 and a.disarmed and not a.partial
-    assert sum(d == "out" and f.get("op") == "ARM" for d, f, _, _ in a.frames) == 1
+    assert a.job is not None and all(
+        f.get("method", "GET") == "GET" for d, f, _, _ in a.frames if d == "out"
+    )
     assert all(not value for value in a.buffers.values())
     rows = [g.loads(line) for line in raw.splitlines()]
     for direction, phase in (("out", "write_requested"), ("in", "read")):
         wire = b"".join(
             bytes.fromhex(row["data_hex"])
             for row in rows
-            if row["carrier"] == "wtp" and row["phase"] == phase
+            if row["carrier"] == "management" and row["phase"] == phase
         )
-        assert [f for d, f, _, _ in a.frames if d == direction] == g._frames(wire, "wtp", direction)
+        assert [f for d, f, _, _ in a.frames if d == direction] == g._frames(
+            wire, "management", direction
+        )
 
 
 @pytest.mark.parametrize(
-    "mutation",
-    [
-        "stale",
-        "future",
-        "clock_step",
-        "late",
-        "uncertain",
-        "not_sync",
-        "bad_leap",
-        "wrong_arm_job",
-        "wrong_load_job",
-        "unacknowledged",
-        "disarmed",
-    ],
+    "mutation", ["stale", "future", "clock_step", "late", "unacknowledged", "disarmed"]
 )
 def test_eligibility_refusals(running, mutation):
     mono, wall, offset = clocks(running)
-    arm = next(f for f in running.acks.values() if f["op"] == "ARM")
-    load = next(f for f in running.acks.values() if f["op"] == "LOAD")
     if mutation == "stale":
         mono += g.FRESH_NS + 1
         wall += g.FRESH_NS + 1
@@ -226,75 +167,29 @@ def test_eligibility_refusals(running, mutation):
     elif mutation == "late":
         wall += 4_000_000_000
         offset = wall - mono
-    elif mutation == "uncertain":
-        arm["body"]["clock"]["uncertainty_ns"] = "100000001"
-    elif mutation == "not_sync":
-        arm["body"]["clock"]["state"] = "unsynchronized"
-    elif mutation == "bad_leap":
-        arm["body"]["clock"]["leap"] = "unknown"
-    elif mutation == "wrong_arm_job":
-        arm["body"]["job_id"] = "f" * 32
-    elif mutation == "wrong_load_job":
-        load["body"]["job_id"] = "f" * 32
     elif mutation == "unacknowledged":
-        del running.acks[arm["request_id"]]
-    elif mutation == "disarmed":
+        running.delivery = ("pending",)
+    else:
         running.disarmed = True
     assert not running.eligible(mono, wall, offset)
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "wrong_boot",
-        "wrong_session",
-        "duplicate",
-        "regressing_id",
-        "different_job",
-        "inactive_running",
-        "owner_lost",
-    ],
-)
-def test_conflicting_event_disarms(running, mutation):
-    event = copy.deepcopy(running.running[2])
-    event["event_id"] = str(int(event["event_id"]) + 1)
-    if mutation == "wrong_boot":
-        event["boot_id"] = "f" * 32
-    elif mutation == "wrong_session":
-        event["session_id"] = "f" * 32
-    elif mutation == "duplicate":
-        event["event_id"] = running.running[2]["event_id"]
-    elif mutation == "regressing_id":
-        event["event_id"] = "1"
-    elif mutation == "different_job":
-        event["body"]["job_id"] = "f" * 32
-    elif mutation == "inactive_running":
-        event["body"]["output_active"] = False
-    elif mutation == "owner_lost":
-        owner = next(f for f in running.requests.values() if f["op"] == "CLAIM")["body"]["owner_id"]
-        event["event"] = "OWNER_RELEASED"
-        event["body"] = {"owner_id": owner, "reason": "lease_expired", "output_active": False}
-    g.validate_contract(event, "wtp")
-    try:
-        running.accept("in", event, running.running[0], running.sequence + 1)
-    except ValueError:
-        return
-    assert not running.eligible(*clocks(running))
-
-
-def test_claim_ack_must_match_requested_owner(running):
-    ack = next(f for f in running.acks.values() if f["op"] == "CLAIM")
-    ack["body"]["owner_id"] = "f" * 32
-    g.validate_contract(ack, "wtp")
-    assert not running.eligible(*clocks(running))
-
-
-def test_expired_lease_cannot_authorize_injection(running):
-    ack = next(f for f in running.acks.values() if f["op"] == "CLAIM")
-    arm = next(f for f in running.acks.values() if f["op"] == "ARM")
-    ack["body"]["expires_monotonic_ns"] = arm["body"]["start_monotonic_ns"]
-    g.validate_contract(ack, "wtp")
-    assert not running.eligible(*clocks(running))
+@pytest.mark.parametrize("mutation", ["boot", "session", "id", "method"])
+def test_refuse_foreign_or_mutating_request(running, mutation):
+    request = copy.deepcopy(
+        next(f for d, f, _, _ in running.frames if d == "out" and f["operation"] == "request")
+    )
+    request["id"] = running.next_id
+    if mutation == "boot":
+        request["target"]["boot_id"] = "f" * 32
+    elif mutation == "session":
+        request["session"] = "f" * 32
+    elif mutation == "id":
+        request["id"] -= 1
+    else:
+        request["method"] = "PUT"
+    with pytest.raises(ValueError):
+        running.accept("out", request, running.last_ns, running.sequence + 1)
 
 
 @pytest.mark.parametrize("phase", ["read_failed", "write_failed"])
@@ -303,7 +198,7 @@ def test_usb_failure_disarms(running, phase):
         schema_version=1,
         sequence=running.sequence + 1,
         monotonic_ns=str(running.last_ns),
-        carrier="wtp",
+        carrier="management",
         phase=phase,
         io_id=999,
         data_hex="",
@@ -485,11 +380,7 @@ def fabricated_assessment(tmp_path):
     assert g.validate_retained(run)["outcome"] == "cleanup_failed"
     a = g.Audit(plan)
     a.feed((run / "usb-io.jsonl").read_bytes())
-    _d, event, stamp, seq = next(
-        row
-        for row in a.frames
-        if row[1].get("event") == "JOB_STATE" and row[1]["body"]["state"] == "running"
-    )
+    stamp, seq, event = a.running
     intent = dict(
         run=str(run),
         plan_sha256=g.plan_digest(plan),
@@ -736,13 +627,11 @@ def test_unknown_host_clock_refuses(running):
 
 
 def test_disarm_cannot_rearm(running):
-    event = copy.deepcopy(running.running[2])
-    event["event_id"] = "100"
-    event["body"]["output_active"] = False
-    running.accept("in", event, running.running[0], running.sequence + 1)
-    event["event_id"] = "101"
-    event["body"]["output_active"] = True
-    running.accept("in", event, running.running[0], running.sequence + 2)
+    raw = (RUN / "usb-io.jsonl").read_bytes()
+    for line in raw.splitlines(keepends=True):
+        if g.loads(line)["sequence"] > running.sequence:
+            running.feed(line)
+    assert running.disarmed
     assert not running.eligible(*clocks(running))
 
 
@@ -770,35 +659,7 @@ def valid_assessment(tmp_path):
     plan = g.read(run / "requested-plan.json")
     save_json(root / "plan.json", plan)
     raw_rows = [g.loads(line) for line in (run / "usb-io.jsonl").read_bytes().splitlines()]
-    incoming = [row for row in raw_rows if row["carrier"] == "wtp" and row["phase"] == "read"]
-    original_wire = b"".join(bytes.fromhex(row["data_hex"]) for row in incoming)
-    frames = g._frames(original_wire, "wtp", "in")
-    old_pos = 0
-    changed_end = None
-    for frame in frames:
-        old_pos += 16 + int.from_bytes(original_wire[old_pos + 8 : old_pos + 12], "big")
-        if frame.get("event") == "JOB_STATE" and frame["body"]["state"] == "running":
-            frame["body"]["output_active"] = True
-            changed_end = old_pos
-    wire = b""
-    for frame in frames:
-        payload = encode(frame)
-        wire += (
-            b"WTPF\x01\x01\x00\x00" + struct.pack(">II", len(payload), crc32c(payload)) + payload
-        )
-    assert len(wire) == len(original_wire) - 1
-    position = old_pos = 0
-    for row in incoming:
-        old_count = len(bytes.fromhex(row["data_hex"]))
-        count = old_count
-        if old_pos < changed_end <= old_pos + old_count:
-            count -= 1
-        row["data_hex"] = wire[position : position + count].hex()
-        position += count
-        old_pos += old_count
-    assert position == len(wire)
-    raw = b"".join((json.dumps(row) + "\n").encode() for row in raw_rows)
-    (run / "usb-io.jsonl").write_bytes(raw)
+    raw = (run / "usb-io.jsonl").read_bytes()
     a = g.Audit(plan, host_uncertainty_ns=100_000_000)
     prefix = b""
     for line in raw.splitlines(keepends=True):
@@ -806,9 +667,8 @@ def valid_assessment(tmp_path):
         prefix += line
         if a.running:
             break
-    event_time = a.running[0]
-    arm = next(f["body"] for f in a.acks.values() if f["op"] == "ARM")
-    offset = int(arm["start_utc_ns"]) + 100_000_000 - event_time
+    event_time = a.last_ns
+    offset = a.start + 100_000_000 - event_time
     started = int(raw_rows[0]["monotonic_ns"]) - 100_000_000
     pd = g.plan_digest(plan)
     source = g.digest(DRAFT)
@@ -850,7 +710,7 @@ def valid_assessment(tmp_path):
         wall_offset_ns=offset,
         host_uncertainty_ns=100_000_000,
         # Independent oracle: fixture has 4.9s remaining; freshness is the limiting bound.
-        valid_until_monotonic_ns=event_time + 250_000_000,
+        valid_until_monotonic_ns=a.running[0] + 250_000_000,
         audit=dict(
             bytes=len(prefix),
             sha256=__import__("hashlib").sha256(prefix).hexdigest(),
@@ -977,9 +837,9 @@ def test_assessor_positive_in_fresh_process(valid_assessment):
         "supervisor_cancelled",
         "receipt_disagrees",
         "false_deadline",
-        "abort_before_signal",
+        "terminal_before_signal",
         "partial_prefix",
-        "missing_abort",
+        "missing_terminal",
         "fixture_promotion",
     ],
 )
@@ -1006,7 +866,9 @@ def test_isolated_corruption_from_valid_assessment(valid_assessment, mutation):
     elif mutation == "wrong_prefix_hash":
         sent["proof"]["audit"]["sha256"] = "0" * 64
     elif mutation == "wrong_trigger":
-        intent["trigger"]["body"]["output_active"] = False
+        body = g.loads(intent["trigger"]["body"])
+        body["job"]["output_active"] = False
+        intent["trigger"]["body"] = json.dumps(body)
     elif mutation == "unknown_clock":
         p = root / "host-preflight.json"
         value = g.read(p)
@@ -1042,10 +904,8 @@ def test_isolated_corruption_from_valid_assessment(valid_assessment, mutation):
         save_json(p, value)
     elif mutation == "false_deadline":
         sent["proof"]["valid_until_monotonic_ns"] += 1
-    elif mutation == "abort_before_signal":
-        a = g.Audit(g.read(root / "plan.json"))
-        a.feed((run / "usb-io.jsonl").read_bytes())
-        when = next(stamp for d, f, stamp, seq in a.frames if d == "out" and f["op"] == "ABORT")
+    elif mutation == "terminal_before_signal":
+        when = int(g.loads((run / "usb-io.jsonl").read_bytes().splitlines()[-1])["monotonic_ns"])
         sent["after_ns"] = when + 1
         sent["after_wall_ns"] = when + 1 + sent["proof"]["wall_offset_ns"]
     elif mutation == "partial_prefix":
@@ -1054,10 +914,10 @@ def test_isolated_corruption_from_valid_assessment(valid_assessment, mutation):
         sent["proof"]["audit"]["sha256"] = (
             __import__("hashlib").sha256(raw[: sent["proof"]["audit"]["bytes"]]).hexdigest()
         )
-    elif mutation == "missing_abort":
-        p = run / "observation/transaction.json"
+    elif mutation == "missing_terminal":
+        p = run / "final.json"
         value = g.read(p)
-        value["abort"] = None
+        value["status"]["job"]["terminal_records"] = []
         save_json(p, value)
         rehash_run(run)
     elif mutation == "fixture_promotion":
@@ -1081,28 +941,14 @@ def test_isolated_corruption_from_valid_assessment(valid_assessment, mutation):
     assert code == 1 and result["assessment"] != "passed", result
 
 
-@pytest.mark.parametrize("cause", ["stale", "clock_step", "lease"])
+@pytest.mark.parametrize("cause", ["stale", "clock_step"])
 def test_timing_refusal_is_permanent(running, cause):
     mono, wall, offset = clocks(running)
     if cause == "stale":
         running.eligible(mono + 250_000_001, wall + 250_000_001, offset)
-    elif cause == "clock_step":
-        running.eligible(mono, wall + 20_000_001, offset)
     else:
-        claim = next(f for f in running.acks.values() if f["op"] == "CLAIM")
-        original = claim["body"]["expires_monotonic_ns"]
-        claim["body"]["expires_monotonic_ns"] = "0"
-        running.eligible(mono, wall, offset)
-        claim["body"]["expires_monotonic_ns"] = original
+        running.eligible(mono, wall + 20_000_001, offset)
     assert running.disarmed and not running.eligible(mono, wall, offset)
-
-
-@pytest.mark.parametrize("op", ["CLAIM", "ARM"])
-def test_second_control_attempt_disarms(running, op):
-    request = copy.deepcopy(next(r for r in running.requests.values() if r["op"] == op))
-    request["request_id"] = "f" * 32
-    running.accept("out", request, running.last_ns, running.sequence + 1)
-    assert not running.eligible(*clocks(running))
 
 
 def test_direct_watcher_requires_explicit_enablement(tmp_path):

@@ -9,11 +9,12 @@ import pytest
 
 from tests.support import pico_connected_capture as connected
 from tests.support import pico_governance as base
+from tests.unit.test_pico_campaign import make_snapshot
 from wsprrypi_qualification import pico_live, pico_smoke, pico_wire
 from wsprrypi_qualification.offline import artifact, write_json_new
 from wsprrypi_qualification.pico_audit import AuditedStream, WireAudit
 from wsprrypi_qualification.pico_campaign import compose_pico_campaign
-from wsprrypi_qualification.pico_wire import ManagementClient, WtpClient, encode, loads
+from wsprrypi_qualification.pico_wire import ManagementClient, encode, loads
 
 
 class ManagementStream:
@@ -22,7 +23,7 @@ class ManagementStream:
     def __init__(self, adapter):
         self.adapter = adapter
         self.pending = bytearray()
-        self.snapshot = base.make_snapshot(
+        self.snapshot = make_snapshot(
             gps=adapter.fixture_scenario == "legacy-auto",
             automatic=adapter.fixture_scenario == "legacy-auto",
         )
@@ -32,6 +33,12 @@ class ManagementStream:
     def write(self, data, deadline):
         request = loads(data[8:])
         operation = request["operation"]
+        fixture = getattr(self.adapter, "fixture_stream", None)
+        native = None
+        if fixture is not None:
+            fixture.write(data, deadline)
+            header = fixture.read(8, deadline)
+            native = loads(fixture.read(int.from_bytes(header[4:], "big"), deadline))
         if operation == "hello":
             body = dict(
                 schema="usb-management-discovery/1",
@@ -44,29 +51,32 @@ class ManagementStream:
             body = dict(acknowledged=True)
         else:
             resource = request["path"].rsplit("/", 1)[1]
-            if resource == "status":
-                self.snapshot = (
-                    base.make_snapshot()
-                    if self.adapter._wtp is None
-                    else base.Adapter.snapshot(self.adapter)
-                )
-            if self.adapter.fixture_scenario == "busy":
-                self.snapshot["status"]["job"]["owner_id"] = "f" * 32
-            if self.adapter.fixture_scenario in {"legacy-manual", "legacy-auto"}:
-                status = self.snapshot["status"]["job"]
-                if self.adapter.fixture_scenario == "legacy-auto":
-                    self.snapshot = base.make_snapshot(gps=True, automatic=True)
-                    self.snapshot["status"]["job"] = status
-                    if self.adapter._wtp is not None:
-                        self.snapshot["capabilities"]["wtp"] = self.adapter.wtp.request("CAPS", {})
-                    if status["state"] == "loaded":
-                        self.snapshot["rf-calibration"]["selection"].update(
-                            prepared_source="gps", prepared_generation="7", prepared_ppb=25
-                        )
-                self.snapshot["rf-calibration"]["selection"].pop("prepared_input", None)
-                self.snapshot["rf-calibration"]["selection"]["future_telemetry"] = {"value": 1}
-                self.snapshot["ntp-observations"].pop("network", None)
-            body = self.snapshot[resource]
+            if resource == "operations":
+                body = loads(native["body"])
+                if body["job"]["state"] == "running" and body["job"]["output_active"]:
+                    fixture.clock.running_observed = True
+            else:
+                if resource == "status" and native is not None:
+                    actual = loads(native["body"])
+                    self.snapshot["status"]["job"] = actual["job"]
+                    self.snapshot["status"]["standalone"] = actual["standalone"]
+                    if self.adapter.fixture_scenario == "busy":
+                        self.snapshot["status"]["job"]["owner_id"] = "f" * 32
+                if resource == "message-schedule" and native is not None:
+                    self.snapshot[resource] = loads(native["body"])
+                if resource == "rf-calibration" and native is not None:
+                    selection = self.snapshot[resource]["selection"]
+                    active = self.snapshot["status"]["job"]["state"] in {"armed", "running"}
+                    gps = self.adapter.fixture_scenario == "legacy-auto"
+                    selection.update(
+                        prepared_source=("gps" if gps else "manual") if active else None,
+                        prepared_generation=("7" if gps else "0") if active else None,
+                        prepared_ppb=(25 if gps else 0) if active else None,
+                    )
+                    if self.adapter.fixture_scenario in {"legacy-auto", "legacy-manual"}:
+                        selection.pop("prepared_input", None)
+                        selection["future_telemetry"] = {"value": 1}
+                body = self.snapshot[resource]
         reply = dict(
             schema="usb-management/1",
             id=request["id"],
@@ -90,10 +100,6 @@ class ManagementStream:
 
 
 class Adapter(connected.Adapter, pico_smoke.SmokeAdapter):
-    def start_wtp(self):
-        self._wtp = WtpClient(AuditedStream(self.fixture_stream, self.audit, "wtp"))
-        self.wtp.request("HELLO", dict(versions=["WTP/1"], client_name="smoke", client_version="1"))
-
     def snapshot(self, *, initial=False):
         return pico_live.PicoLiveAdapter.snapshot(self, initial=initial)
 
@@ -155,7 +161,7 @@ def run_case(source: Path, native: Path, wsprd: Path, output: Path, scenario: st
                 adapter.plan, adapter.cancel, adapter.reporter = plan, cancel, reporter
                 adapter.audit = WireAudit(output / "usb-io.jsonl")
                 adapter.fixture_stream, adapter.fixture_output = stream, output
-                adapter._wtp = None
+                adapter.observed_owner = None
                 adapter.fixture_scenario = scenario
                 adapter.management = ManagementClient(
                     AuditedStream(ManagementStream(adapter), adapter.audit, "management"),

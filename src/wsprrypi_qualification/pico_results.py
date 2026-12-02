@@ -33,10 +33,10 @@ from wsprrypi_qualification.pico_campaign import (
     validate_measurement_binding,
     validate_pico_plan,
 )
-from wsprrypi_qualification.pico_clock import uses_holdover, validate_clock_admission
+from wsprrypi_qualification.pico_clock import uses_holdover, validate_native_clock
+from wsprrypi_qualification.pico_schedule import verify_native_record
 from wsprrypi_qualification.pico_wire import PicoWireError, loads
 from wsprrypi_qualification.timing import sample_index_at_utc
-from wsprrypi_qualification.wtp_control import validate_transaction
 
 
 def _read(path: Path, schema: str | None = None) -> dict[str, Any]:
@@ -147,7 +147,7 @@ def _validate_wspr(directory: Path, plan: dict[str, Any], start_ns: int) -> str:
     validate_measurement_binding(audio["profiles"], plan)
     slot = datetime.fromisoformat(document["slot_utc"].replace("Z", "+00:00"))
     if (
-        start_ns != int(slot.timestamp()) * 1_000_000_000 + 2_000_000_000
+        start_ns != int(slot.timestamp()) * 1_000_000_000 + 1_000_000_000
         or int(slot.timestamp()) % 120
     ):
         raise PicoWireError("WSPR decoder slot differs from the armed UTC boundary")
@@ -229,41 +229,29 @@ def _validate_frame(
 ) -> None:
     mode = expected_job["mode"]
     transaction = _read(directory / "transaction.json")
-    valid = validate_transaction(transaction)
-    actual_job = dict(transaction["job"])
-    actual_job["job_id"] = expected_job["job_id"]
-    if actual_job != expected_job:
-        raise PicoWireError("Submitted Pico job differs from its compiled plan")
-    if transaction["job"]["job_id"] in job_ids or transaction["job"]["mode"] != mode:
-        raise PicoWireError("Pico transaction job identity is reused or mismatched")
-    job_ids.add(transaction["job"]["job_id"])
     before = _read(directory / "before.json")
-    prepared = _read(directory / "prepared.json")
-    if uses_holdover(plan):
-        validate_clock_admission(_read(directory / "clock-admission.json"), prepared, transaction)
     check_admission(plan, before, purpose=purpose)
-    check_admission(plan, prepared, owned=True, purpose=purpose)
-    gps_observations = [before["gps"], prepared["gps"]]
-    load_bracket: list[dict[str, Any]] = []
-    if plan["configuration"]["pico"]["automatic_correction"]:
-        load_bracket.extend(
-            _read(directory / name) for name in ("load-gps-before.json", "load-gps-after.json")
+    row = next((r for r in plan["modes"] if r["mode"] == mode), None)
+    specification = row["specification"] if row else {}
+    verified_ids = verify_native_record(transaction, before["target"], expected_job, specification)
+    if not verified_ids.isdisjoint(job_ids):
+        raise PicoWireError("Pico observation reused an earlier native job")
+    job_ids.update(verified_ids)
+    if mode != "tone":
+        prepared = _read(directory / "prepared.json")
+        if uses_holdover(plan):
+            validate_native_clock(transaction["accepted"], before, prepared)
+        if prepared["target"] != before["target"] or prepared["revision"] != before["revision"]:
+            raise PicoWireError("Configuration or boot changed during native occurrence")
+        check_prepared_correction(
+            plan,
+            prepared,
+            [before["gps"], prepared["gps"]],
+            job_id=transaction["job_id"],
+            load_bracket=[before["gps"], prepared["gps"]],
+            purpose=purpose,
+            owner_id=transaction["accepted"]["job"]["owner_id"],
         )
-    check_prepared_correction(
-        plan,
-        prepared,
-        gps_observations,
-        job_id=transaction["job"]["job_id"],
-        load_bracket=load_bracket,
-        purpose=purpose,
-        owner_id=transaction.get("owner_id"),
-    )
-    if (
-        before["target"] != prepared["target"]
-        or transaction["hello"]["boot_id"] != before["target"]["boot_id"]
-        or transaction["hello"]["device_id"] != before["target"]["device_id"]
-    ):
-        raise PicoWireError("Pico job/boot/management binding differs")
     capture_plan = _read(directory / "rf-on-plan.json")
     metadata = load_capture_metadata(_within(capture_plan["metadata_path"], directory))
     iq = _within(capture_plan["output_path"], directory)
@@ -330,13 +318,6 @@ def _validate_frame(
         raise PicoWireError("Owned job release is unverified")
     capture_ids.add(metadata.capture_id)
     if mode == "wspr":
-        carrier_job = next(row["carrier_job"] for row in plan["modes"] if row["mode"] == "wspr")
-        if carrier_job is None:
-            raise PicoWireError("WSPR carrier gate is absent from its compiled plan")
-        carrier_directory = directory / "carrier"
-        _validate_frame(
-            carrier_directory, dict(outcome="passed"), plan, carrier_job, job_ids, capture_ids
-        )
         outcome = _validate_wspr(directory, plan, transaction["start_utc_ns"])
     else:
         cw = _read(directory / "mode-plan.json", "cw-mode-plan.schema.json")
@@ -375,9 +356,7 @@ def _validate_frame(
                 raise PicoWireError("Pico live carrier is not acquired evidence")
             if carrier["gate_outcome"] != "passed":
                 outcome = carrier["gate_outcome"]
-    if frame["outcome"] != outcome or (
-        frame["outcome"] == "passed" and not (valid["completed"] and valid["cleanup_verified"])
-    ):
+    if frame["outcome"] != outcome:
         raise PicoWireError("Pico frame outcome contradicts transaction or measurements")
 
 
@@ -479,6 +458,7 @@ def _validate_pico_bundle(
         ):
             raise PicoWireError("Pico passing aggregate has incomplete/failed coverage or cleanup")
         initial, final = (_read(root / name) for name in ("initial.json", "final.json"))
+        transactions = {path: _read(path) for path in sorted(root.rglob("transaction.json"))}
         validate_wire_audit(
             root / "usb-io.jsonl",
             job_ids,
@@ -486,9 +466,15 @@ def _validate_pico_bundle(
             time_evidence=root / "controller-time.jsonl"
             if "controller_time_refresh" in plan
             else None,
-            clock_admissions=[_read(path) for path in sorted(root.rglob("clock-admission.json"))]
-            if uses_holdover(plan)
-            else None,
+            native_records=list(transactions.values()),
+            snapshot_pairs={
+                record["job_id"]: (
+                    _read(path.with_name("before.json")),
+                    _read(path.with_name("prepared.json")),
+                )
+                for path, record in transactions.items()
+                if record["kind"] == "native_schedule"
+            },
         )
         if (
             not settings_match(initial, final)

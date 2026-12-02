@@ -33,10 +33,7 @@ def main():
         audit.feed(line)
         for direction, frame, _, _ in audit.frames[before:]:
             frames.append(dict(direction=direction, frame=frame))
-            if frame.get("event") == "JOB_STATE" and frame["body"]["state"] == "running":
-                frame["body"]["output_active"] = (
-                    True  # Explicit synthetic trigger, never firmware evidence.
-                )
+            if audit.running is not None:
                 value = dict(
                     execution_kind="offline_benign",
                     qualification_claim=False,

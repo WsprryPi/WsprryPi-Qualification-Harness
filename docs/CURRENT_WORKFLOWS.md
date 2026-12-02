@@ -410,7 +410,7 @@ is `wtp_control.run_transaction`; the CLI is `validate-wtp-transaction`.
 Use `complete-test pico RECEIVER_HOST --pico-configuration CONFIG --pico-compiler COMPILER`
 with the exact `--sdr` selector and either `--rehearse` or explicitly authorized
 `--enable-rf`. This route has its own Pico target, read-only setup/admission,
-production finite jobs, and result validator. It supports GPIO and Si5351 with
+finite Test Tone control, observation of matching saved native WSPR and message schedules, and a result validator. It supports GPIO and Si5351 with
 explicit GPS/PPS and correction subcases. See [Pico RF campaigns](development/pico-rf-campaign.md).
 
 For the separately authorized, nonqualifying one-job governance gate, use the [bounded runner](development/pico-governance-gate.md#one-job-runner-and-the-physical-gate). Its offline connected checks use simulated scheduling; its physical route permits one short QRSS observation with separate operation, cleanup, analysis, and validation deadlines. It does not change campaign qualification counts. Its contextual diagnostic policy separates required governance evidence from unassessed telemetry and unavailable calibration provenance; full qualification retains the complete current contract.

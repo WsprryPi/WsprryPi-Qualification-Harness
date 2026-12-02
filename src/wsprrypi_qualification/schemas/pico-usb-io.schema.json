@@ -21,7 +21,7 @@
       "minimum": 1
     },
     "monotonic_ns": {
-      "$ref": "pico-wtp.schema.json#/$defs/u64"
+      "$ref": "pico-control.schema.json#/$defs/execution-core/$defs/u64"
     },
     "carrier": {
       "enum": [

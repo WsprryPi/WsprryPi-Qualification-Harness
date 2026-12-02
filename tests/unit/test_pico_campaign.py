@@ -42,7 +42,6 @@ def configuration(engine="pio-dma-gp2", gps=False, automatic=False):
             device_id=DEVICE,
             engine=engine,
             management_port="management-role-4",
-            wtp_port="wtp-role-2",
             gps_enabled=gps,
             utc_source="gps" if gps else "sntp",
             automatic_correction=automatic,
@@ -129,7 +128,6 @@ def make_plan(config=None):
             dict(
                 mode="tone",
                 independent_observations=3,
-                carrier_job=None,
                 specification=dict(
                     mode="tone",
                     job_id="a" * 32,
@@ -161,7 +159,7 @@ def make_snapshot(engine="pio-dma-gp2", gps=False, automatic=False):
     value["hardware"]["gpio_drive"]["target"]["device_id"] = DEVICE
     value["hardware"]["execution_engine"] = engine
     value["hardware"]["gpio_drive"]["execution_engine"] = engine
-    value["capabilities"]["wtp"]["engine"] = engine
+    value["capabilities"]["execution"]["engine"] = engine
     status = value["status"]["standalone"]
     status.update(
         engine=engine,
@@ -594,11 +592,10 @@ def test_stale_compiler_inputs_are_refused_before_live_access(tmp_path):
         pytest.skip("Explicit production encoder integration")
     source = Path(source)
     candidate = tmp_path / "candidate source"
-    for name in ("src/encoding", "src/wtp"):
+    for name in ("src/encoding", "src/runtime", "src/rf"):
         shutil.copytree(source / name, candidate / name)
     for name in (
         "engineering/protocol/control-1.schema.json",
-        "engineering/protocol/wtp-1.schema.json",
         "engineering/protocol/network-diagnostics.schema.json",
         "engineering/protocol/rf-calibration-diagnostics.schema.json",
         "scripts/usb_installer.py",
@@ -624,8 +621,6 @@ def test_wrapped_cancellation_and_cleanup_precedence(
 ):
     from types import SimpleNamespace
 
-    from wsprrypi_qualification.wtp_control import WtpControlError
-
     class Adapter:
         def __init__(self, *_args):
             self.usb = SimpleNamespace(identity={})
@@ -639,9 +634,7 @@ def test_wrapped_cancellation_and_cleanup_precedence(
 
         def observe(self, *_args, **_kwargs):
             self.jobs_attempted = True
-            raise WtpControlError(
-                "wrapped transaction failure", {"cleanup_verified": True}
-            ) from cause()
+            raise PicoWireError("observation interrupted") from cause()
 
         def begin_cleanup(self):
             pass
@@ -668,20 +661,12 @@ def test_wrapped_cancellation_and_cleanup_precedence(
 
 def test_missed_transmitter_job_is_failed_not_a_fixture_block():
     from wsprrypi_qualification.pico_live import _error_outcome
-    from wsprrypi_qualification.wtp_control import WtpControlError
+    from wsprrypi_qualification.pico_schedule import NativeExecutionError
+    from wsprrypi_qualification.pico_serial import PicoCleanupError
 
-    assert (
-        _error_outcome(
-            WtpControlError("missed", dict(cleanup_verified=True, status=dict(state="missed")))
-        )
-        == "failed"
-    )
-    assert (
-        _error_outcome(
-            WtpControlError("failed", dict(cleanup_verified=False, status=dict(state="failed")))
-        )
-        == "cleanup_failed"
-    )
+    failed = NativeExecutionError("missed")
+    assert _error_outcome(failed) == "failed"
+    assert _error_outcome(PicoCleanupError(failed, RuntimeError("cleanup"))) == "cleanup_failed"
 
 
 @pytest.mark.parametrize("engine", ["pio-dma-gp2", "si5351"])

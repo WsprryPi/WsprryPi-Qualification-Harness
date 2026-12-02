@@ -37,6 +37,7 @@ def main() -> None:
             ".",
             "-B",
             str(native),
+            "-DCMAKE_BUILD_TYPE=Release",
             "-DWSPQ_BUILD_SOAPY=OFF",
             "-DWSPQ_BUILD_TESTS=ON",
             f"-DWSPQ_PICO_SOURCE={source}",
@@ -54,6 +55,7 @@ def main() -> None:
     values = {
         "WSPQ_PICO_SOURCE": str(source),
         "WSPQ_PICO_COMPILER": str(compiler),
+        "WSPQ_PICO_GOVERNANCE_BUILD": str(compiler.parent),
         "WSPQ_PICO_EXPECTED_REVISION": revision,
     }
     if platform.system() != "Windows":
@@ -75,11 +77,22 @@ def main() -> None:
                 "--build",
                 str(fixture),
                 "--target",
-                "endpoint_driver",
+                "test_tone_api_tests",
+                "message_schedule_tests",
                 "usb_management_driver",
                 "frequency_policy_tests",
                 "--parallel",
                 "2",
+            ]
+        )
+        run(
+            [
+                "ctest",
+                "--test-dir",
+                str(fixture),
+                "--output-on-failure",
+                "-R",
+                "^(test_tone_api|message_schedule_tests|frequency_policy_tests)$",
             ]
         )
         values["WSPQ_PICO_TEST_BUILD"] = str(fixture)

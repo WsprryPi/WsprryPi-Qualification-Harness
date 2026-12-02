@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from wsprrypi_qualification.offline import validate_document
+from wsprrypi_qualification.pico_event_plan import validate_event_job
 from wsprrypi_qualification.pico_wire import (
     ManagementClient,
     PicoWireError,
@@ -23,7 +25,6 @@ from wsprrypi_qualification.pico_wire import (
     validate_contract,
     wtp_frame,
 )
-from wsprrypi_qualification.wtp_control import validate_event_job
 
 
 class MemoryStream:
@@ -416,95 +417,13 @@ def test_production_usb_management_ack_closed_control(pico_build):
         stream.close()
 
 
-class EndpointStream:
-    def __init__(self, executable):
-        self.pipe = ProcessStream(executable)
-        self.pending = bytearray()
-        self.command(dict(action="connect", principal="usb-physical"))
-        self.command(dict(action="clock", synchronized=True, now_ns="0"))
-
-    def command(self, value):
-        deadline = time.monotonic() + 3
-        self.pipe.write(encode(value) + b"\n", deadline)
-        data = bytearray()
-        while not data.endswith(b"\n"):
-            data.extend(self.pipe.read(1, deadline))
-        response = loads(data)
-        assert response["closed"] is False
-        self.pending.extend(bytes.fromhex(response["hex"]))
-
-    def write(self, data, deadline):
-        self.command(dict(action="send", hex=data.hex()))
-
-    def read(self, maximum, deadline):
-        if not self.pending:
-            raise TimeoutError("No production endpoint output")
-        result = bytes(self.pending[:maximum])
-        del self.pending[:maximum]
-        return result
-
-    def close(self):
-        self.pipe.close()
-
-
-def test_production_usb_wtp_claim_load_arm_abort_release(pico_build):
-    stream = EndpointStream(pico_build / "endpoint_driver")
-    try:
-        client = WtpClient(stream)
-        hello = client.request(
-            "HELLO", dict(versions=["WTP/1"], client_name="harness", client_version="1")
-        )
-        assert hello["device_id"] == "d" * 32
-        caps = client.request("CAPS", {})
-        assert "tone" in caps["modes"]
-        client.request("CLAIM", dict(owner_id="c" * 32, lease_ms=60000))
-        job = dict(
-            job_id="a" * 32,
-            profile="rf-events/1",
-            mode="tone",
-            total_duration_ns="1000000000",
-            allow_frequency_adjustment=True,
-            events=[
-                dict(
-                    offset_ns="0",
-                    duration_ns="1000000000",
-                    rf_on=True,
-                    frequency_nhz="14097100000000000",
-                )
-            ],
-        )
-        validate_event_job(job)
-        assert client.request("LOAD", job)["state"] == "loaded"
-        assert (
-            client.request(
-                "ARM",
-                dict(
-                    job_id=job["job_id"],
-                    start_utc_ns="1001000000000",
-                    max_start_uncertainty_ns="20000000",
-                ),
-            )["state"]
-            == "armed"
-        )
-        client.request("ABORT", dict(job_id=job["job_id"]))
-        status = client.request("STATUS", {})
-        assert status["state"] == "aborted" and status["output_active"] is False
-        client.request("RELEASE", {})
-        assert client.request("STATUS", {})["owner_id"] is None
-    finally:
-        stream.close()
-
-
 def test_vendored_contracts_match_candidate():
     source = os.environ.get("WSPQ_PICO_SOURCE")
     if source is None:
         pytest.skip("Explicit source-pair integration only")
     root = Path(__file__).resolve().parents[2]
-    for name in ("control", "wtp"):
-        assert (root / "schemas" / f"pico-{name}.schema.json").read_bytes() == (
-            Path(source) / "engineering/protocol" / f"{name}-1.schema.json"
-        ).read_bytes()
     for name, filename in (
+        ("control", "control-1"),
         ("network-diagnostics", "network-diagnostics"),
         ("rf-calibration", "rf-calibration-diagnostics"),
     ):
@@ -553,61 +472,13 @@ def test_production_encoder_all_modes():
         job = compiled["jobs"][0]
         assert job["mode"] == mode
         validate_event_job(job)
-        validate_contract(job, "wtp", "job")
+        validate_document(compiled, "pico-compiler-output.schema.json")
         invalid = copy.deepcopy(value)
         invalid["unknown"] = True
         refused = subprocess.run(
             [executable], input=json.dumps(invalid), text=True, capture_output=True, timeout=5
         )
         assert refused.returncode != 0 and not refused.stdout
-
-
-@pytest.mark.parametrize("mode", ["tone", "wspr", "qrss", "fskcw", "dfcw"])
-def test_production_usb_complete_encoded_job(pico_build, mode):
-    from tests.unit.test_pico_campaign import configuration
-    from wsprrypi_qualification.pico_campaign import compiler_input
-
-    compiler = os.environ.get("WSPQ_PICO_COMPILER")
-    assert compiler, "Production driver coverage requires the actual source-pair compiler"
-    result = subprocess.run(
-        [compiler],
-        input=json.dumps(compiler_input(configuration(), mode)),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=5,
-    )
-    job = loads(result.stdout)["jobs"][0]
-    stream = EndpointStream(pico_build / "endpoint_driver")
-    try:
-        client = WtpClient(stream)
-        client.request("HELLO", dict(versions=["WTP/1"], client_name="harness", client_version="1"))
-        client.request("CLAIM", dict(owner_id="c" * 32, lease_ms=60000))
-        client.request("LOAD", job)
-        client.request(
-            "ARM",
-            dict(
-                job_id=job["job_id"],
-                start_utc_ns="1001000000000",
-                max_start_uncertainty_ns="20000000",
-            ),
-        )
-        stream.command(dict(action="clock", synchronized=True, now_ns="1000000000"))
-        assert client.request("STATUS", {})["state"] == "running"
-        # Renew while advancing the fixture's monotonic clock, never sleeping
-        # for waveform edges or simulating a different JobService.
-        end = 1_000_000_000 + int(job["total_duration_ns"])
-        for now in range(21_000_000_000, end, 20_000_000_000):
-            stream.command(dict(action="clock", synchronized=True, now_ns=str(now)))
-            client.request("RENEW", dict(owner_id="c" * 32, lease_ms=60000))
-        stream.command(dict(action="clock", synchronized=True, now_ns=str(end)))
-        status = client.request("STATUS", {})
-        assert status["state"] == "complete" and status["output_active"] is False
-        assert status["terminal_records"][-1]["job_id"] == job["job_id"]
-        client.request("RELEASE", {})
-        assert client.request("STATUS", {})["owner_id"] is None
-    finally:
-        stream.close()
 
 
 def test_production_wspr_matches_independent_wsjtx_oracle():
@@ -631,7 +502,7 @@ def test_production_wspr_matches_independent_wsjtx_oracle():
     events = loads(result.stdout)["jobs"][0]["events"]
     assert (
         "".join(
-            str((int(e["frequency_nhz"]) - int(value["frequency_nhz"])) // 1464843750)
+            str((int(e["frequency_nhz"]) - int(value["frequency_nhz"]) + 2197265625) // 1464843750)
             for e in events
         )
         == vector["symbols"]
@@ -666,71 +537,19 @@ def test_usb_audit_fault_never_blocks_cleanup(tmp_path, monkeypatch):
         audit.close()
 
 
-@pytest.mark.parametrize("lost", ["LOAD", "ARM"])
-def test_production_usb_lost_mutation_reply_aborts_owned_job_without_replay(pico_build, lost):
-    from tests.unit.test_pico_campaign import make_plan
-    from wsprrypi_qualification.wtp_control import WtpControlError, run_transaction
-
-    stream = EndpointStream(pico_build / "endpoint_driver")
-
-    class LostReply(WtpClient):
-        def __init__(self):
-            super().__init__(stream)
-            self.calls = []
-
-        def request(self, operation, body, timeout=8):
-            self.calls.append(operation)
-            result = super().request(operation, body, timeout)
-            if operation == lost:
-                raise TimeoutError("Injected reply loss after production acceptance")
-            return result
-
-    client = LostReply()
-
-    def inactive():
-        status = client.request("STATUS", {})
-        assert status["output_active"] is False
-        return status
-
-    try:
-        with pytest.raises(WtpControlError) as caught:
-            run_transaction(
-                client,
-                make_plan()["modes"][0]["jobs"][0],
-                device_id="d" * 32,
-                start_utc_ns=1_001_000_000_000,
-                wall_ns=lambda: 1_000_000_000_000,
-                before_arm=lambda: {},
-                receiver_ready=lambda: None,
-                verify_inactive=inactive,
-            )
-        assert caught.value.evidence["cleanup_verified"]
-        assert caught.value.evidence["released_status"]["owner_id"] is None
-        assert client.calls.count(lost) == 1
-        assert client.calls.count("ABORT") == 1
-        assert client.calls.count("ARM") == (1 if lost == "ARM" else 0)
-    finally:
-        stream.close()
-
-
-def test_production_usb_audit_reconstructs_fragmented_management_and_wtp(pico_build, tmp_path):
+def test_production_usb_audit_reconstructs_fragmented_management(pico_build, tmp_path):
     from wsprrypi_qualification.pico_audit import AuditedStream, WireAudit, validate_wire_audit
 
     audit = WireAudit(tmp_path / "wire.jsonl")
     management_stream = ProcessStream(pico_build / "usb_management_driver")
-    wtp_stream = EndpointStream(pico_build / "endpoint_driver")
     try:
         management = ManagementClient(
             AuditedStream(management_stream, audit, "management"), "a" * 32
         )
         management.connect()
         management.get("status", "status")
-        wtp = WtpClient(AuditedStream(wtp_stream, audit, "wtp"))
-        wtp.request("HELLO", dict(versions=["WTP/1"], client_name="harness", client_version="1"))
-        wtp.request("PING", {})
     finally:
         management_stream.close()
-        wtp_stream.close()
         audit.close()
     validate_wire_audit(tmp_path / "wire.jsonl", set(), management.hello["target"])
     lines = (tmp_path / "wire.jsonl").read_text().splitlines()

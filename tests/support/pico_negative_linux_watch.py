@@ -1,16 +1,15 @@
-"""Real watcher against synthetic WTP and an owned inert child. No physical runner."""
+"""Real watcher against synthetic UMP1 frames and an owned inert child. No physical runner."""
 
 import importlib.util
 import json
 import os
 import signal
-import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from wsprrypi_qualification.pico_wire import crc32c, encode
+from wsprrypi_qualification.pico_wire import encode
 
 base = Path(sys.argv[1]).resolve(strict=True)
 spec = importlib.util.spec_from_file_location("gate", base / "pico_negative_gate.py")
@@ -139,26 +138,25 @@ try:
     for io, item in enumerate(fixture["frames"], 1):
         f = item["frame"]
         direction = item["direction"]
-        if f.get("op") == "ARM":
-            f["body"]["start_utc_ns"] = str(start)
-            if direction == "in":
-                f["body"]["start_monotonic_ns"] = "11000000000"
-                f["body"]["clock"].update(
-                    utc_now_ns=str(start - 1_000_000_000),
-                    monotonic_now_ns="10000000000",
-                    uncertainty_ns="1",
-                    sync_age_ns="0",
-                )
-        if f.get("op") == "CLAIM" and direction == "in":
-            f["body"]["expires_monotonic_ns"] = "60000000000"
+        if direction == "in":
+            body = g.loads(f["body"])
+            if body.get("schema") == "operations":
+                source_start = body["message_schedule"]["next_start_utc_ns"]
+                if source_start:
+                    body = json.loads(
+                        json.dumps(body)
+                        .replace(source_start, str(start))
+                        .replace("d" * 16 + f"{int(source_start):016x}", "d" * 16 + f"{start:016x}")
+                    )
+                    f["body"] = json.dumps(body)
         payload = encode(f)
-        data = b"WTPF\x01\x01\x00\x00" + struct.pack(">II", len(payload), crc32c(payload)) + payload
+        data = b"UMP1" + len(payload).to_bytes(4, "big") + payload
         rows.append(
             dict(
                 schema_version=1,
                 sequence=len(rows) + 1,
                 monotonic_ns=str(mono),
-                carrier="wtp",
+                carrier="management",
                 phase="write_requested" if direction == "out" else "read",
                 io_id=io,
                 data_hex=data.hex(),
@@ -171,7 +169,7 @@ try:
                     schema_version=1,
                     sequence=len(rows) + 1,
                     monotonic_ns=str(mono),
-                    carrier="wtp",
+                    carrier="management",
                     phase="write_complete",
                     io_id=io,
                     data_hex="",
@@ -205,7 +203,7 @@ value = dict(
     candidate_sha256=g.digest(base / "pico_negative_gate.py"),
     watcher_used=True,
     real_pidfd_signal=True,
-    synthetic_wtp=True,
+    synthetic_management=True,
     decoy_survived_injection=True,
     all_children_reaped=True,
     elapsed_s=time.monotonic() - started,

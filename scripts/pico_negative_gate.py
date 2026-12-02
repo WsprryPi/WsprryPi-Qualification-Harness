@@ -19,6 +19,11 @@ from pathlib import Path
 from wsprrypi_qualification.pico_audit import _frames, validate_wire_audit
 from wsprrypi_qualification.pico_campaign import plan_digest
 from wsprrypi_qualification.pico_results import settings_match
+from wsprrypi_qualification.pico_schedule import (
+    accepted_occurrence,
+    completed_occurrence,
+    next_occurrence,
+)
 from wsprrypi_qualification.pico_smoke import (
     check_scope,
     validate_management_snapshots,
@@ -363,7 +368,11 @@ class Audit:
         self.boot = None
         self.job = None
         self.host_uncertainty_ns = host_uncertainty_ns
-        self.event_id = -1
+        self.start = None
+        self.target = None
+        self.pending = None
+        self.delivery = None
+        self.next_id = 1
 
     def feed(self, data):
         self.partial += data
@@ -381,169 +390,120 @@ class Audit:
                 r["error"] is not None and r["phase"] != "read_timeout"
             ):
                 self.disarmed = True
-            if r["carrier"] != "wtp" or r["phase"] not in ("write_requested", "read"):
+            if r["carrier"] != "management":
+                raise ValueError("Unexpected transport in native schedule audit")
+            if r["phase"] not in ("write_requested", "read"):
                 continue
             direction = "out" if r["phase"] == "write_requested" else "in"
             self.buffers[direction] += bytes.fromhex(r["data_hex"])
-            while len(self.buffers[direction]) >= 16:
+            while len(self.buffers[direction]) >= 8:
                 b = self.buffers[direction]
-                n = int.from_bytes(b[8:12], "big")
-                if n > 65536 or n == 0:
-                    raise ValueError("Bad frame size")
-                if len(b) < 16 + n:
+                n = int.from_bytes(b[4:8], "big")
+                if b[:4] != b"UMP1" or not 0 < n <= 65536:
+                    raise ValueError("Invalid USB management frame")
+                if len(b) < 8 + n:
                     break
-                frame = _frames(b[: 16 + n], "wtp", direction)[0]
-                self.buffers[direction] = b[16 + n :]
-                self.frames.append((direction, frame, self.last_ns, r["sequence"]))
-                self.accept(direction, frame, self.last_ns, r["sequence"])
+                frame = _frames(b[: 8 + n], "management", direction)[0]
+                self.buffers[direction] = b[8 + n :]
+                self.frames.append((direction, frame, self.last_ns, self.sequence))
+                self.accept(direction, frame, self.last_ns, self.sequence)
 
-    def accept(self, d, f, stamp, sequence):
-        if self.session is None:
-            self.session = f["session_id"]
-        if f["session_id"] != self.session:
-            self.disarmed = True
-            raise ValueError("Mixed WTP session")
-        if d == "out":
-            if f["type"] != "request" or f["request_id"] in self.requests:
-                raise ValueError("Duplicate or invalid request")
-            self.requests[f["request_id"]] = f
+    def accept(self, direction, frame, stamp, sequence):
+        if frame.get("schema") != "usb-management/1":
+            raise ValueError("Invalid USB schema")
+        if self.target is not None and (
+            frame["target"] != self.target or frame["session"] != self.session
+        ):
+            raise ValueError("USB target or session changed")
+        if direction == "out":
+            operation = frame["operation"]
+            expected = "hello" if self.target is None else "ack" if self.delivery else "request"
+            if self.pending or operation != expected or frame["id"] != self.next_id:
+                raise ValueError("USB request sequence changed")
+            if operation == "request" and (
+                frame["method"] != "GET" or frame["body"] or frame["if_match"]
+            ):
+                raise ValueError("Unexpected native schedule mutation")
+            self.pending = frame
+            return
+        req = self.pending
+        if not req or frame["id"] != req["id"] or frame["status"] != 200:
+            raise ValueError("Unbound management response")
+        self.pending = None
+        data = loads(frame["body"])
+        operation = req["operation"]
+        if frame["delivery_required"] is not (operation == "request"):
+            raise ValueError("Invalid management delivery requirement")
+        if operation == "hello":
+            self.target = frame["target"]
+            self.boot = self.target["boot_id"]
+            self.session = frame["session"]
             if (
-                f["op"] in ("CLAIM", "ARM")
-                and sum(r["op"] == f["op"] for r in self.requests.values()) != 1
+                self.target["device_id"] != self.plan["configuration"]["pico"]["device_id"]
+                or self.target["scope"] != "member"
+                or data.get("product") != "WsprryPico"
+            ):
+                raise ValueError("Wrong native device")
+            self.next_id += 1
+        elif operation == "request":
+            self.delivery = (req, frame, stamp, sequence)
+        else:
+            if data != {"acknowledged": True}:
+                raise ValueError("Unconfirmed delivery")
+            request, reply, observed_at, _ = self.delivery
+            self.delivery = None
+            self.next_id += 1
+            path = request["path"]
+            if path not in ("/api/control/v1/status", "/api/control/v1/operations"):
+                return
+            body = loads(reply["body"])
+            job = body["job"]
+            if job["boot_id"] != self.boot:
+                raise ValueError("Foreign job boot")
+            if self.running and (
+                job["state"] != "running"
+                or not job["output_active"]
+                or job["job_id"] != self.job["job_id"]
+                or job["owner_id"] != "e" * 32
             ):
                 self.disarmed = True
-            if f["op"] in ("ABORT", "RELEASE"):
-                self.disarmed = True
-            if f["op"] == "LOAD":
-                if self.job is not None:
-                    raise ValueError("Multiple LOAD attempts")
-                expected = dict(self.plan["modes"][0]["jobs"][0])
-                expected["job_id"] = f["body"]["job_id"]
-                if expected != f["body"]:
-                    raise ValueError("Loaded job differs from plan")
-                self.job = f["body"]
-            return
-        if f["type"] == "response":
-            req = self.requests.get(f["request_id"])
-            if req is None or req["op"] != f["op"] or f["request_id"] in self.acks:
-                raise ValueError("Unbound response")
-            self.acks[f["request_id"]] = f
-            if not f["ok"]:
-                self.disarmed = True
-            if f["ok"] and f["op"] == "CLAIM" and f["body"]["owner_id"] != req["body"]["owner_id"]:
-                self.disarmed = True
-            if f["ok"] and f["op"] == "STATUS" and self.running is not None:
-                body = f["body"]
-                owner = next(
-                    (v["body"]["owner_id"] for v in self.requests.values() if v["op"] == "CLAIM"),
-                    None,
-                )
-                if (
-                    body["boot_id"] != self.boot
-                    or body["owner_id"] != owner
-                    or body["job_id"] != self.job["job_id"]
-                    or body["state"] != "running"
-                    or not body["output_active"]
-                ):
-                    self.disarmed = True
-            if f["op"] == "HELLO" and f["ok"]:
-                body = f["body"]
-                if body["device_id"] != self.plan["configuration"]["pico"]["device_id"]:
-                    raise ValueError("Wrong device")
-                if self.boot is not None and self.boot != body["boot_id"]:
-                    raise ValueError("Boot changed")
-                self.boot = body["boot_id"]
-            return
-        key = (f["boot_id"], f["event_id"])
-        if f["boot_id"] != self.boot or key in self.events or int(f["event_id"]) <= self.event_id:
-            self.disarmed = True
-            raise ValueError("Wrong boot or unordered event")
-        self.event_id = int(f["event_id"])
-        self.events.add(key)
-        if f["event"] != "JOB_STATE":
-            self.disarmed = True
-        if f["event"] == "JOB_STATE" and self.job is not None:
-            b = f["body"]
-            if b.get("job_id") == self.job["job_id"]:
-                if b["state"] == "running" and b["output_active"]:
-                    self.running = (stamp, sequence, f)
-                if b["state"] not in ("loaded", "armed", "running"):
-                    self.disarmed = True
-                if self.running is not None and (b["state"] != "running" or not b["output_active"]):
-                    self.disarmed = True
-            else:
-                self.disarmed = True
+            if path.endswith("/operations"):
+                row = self.plan["modes"][0]
+                if self.start is None:
+                    self.start = next_occurrence(body, self.target, row["specification"])
+                elif job["state"] in ("armed", "running"):
+                    identifier = accepted_occurrence(body, self.target, row["jobs"][0], self.start)
+                    self.job = dict(row["jobs"][0], job_id=identifier)
+                    clock = body["standalone"]
+                    if (
+                        clock["clock_state"] != "synchronized"
+                        or int(clock["uncertainty_ns"]) > 100_000_000
+                    ):
+                        self.disarmed = True
+                    if job["state"] == "running" and job["output_active"]:
+                        self.running = (observed_at, sequence, reply)
 
     def eligible(self, now_mono, now_wall, wall_offset):
         if self.disarmed or self.running is None or self.job is None:
             return False
-        if self.partial or any(self.buffers.values()):
+        if self.partial or any(self.buffers.values()) or self.pending or self.delivery:
             return False
-        if type(self.host_uncertainty_ns) is not int or self.host_uncertainty_ns < 0:
-            self.disarmed = True
-            return False
-        age = now_mono - self.running[0]
-        if not 0 <= age <= FRESH_NS or abs(now_wall - now_mono - wall_offset) > STEP_NS:
-            self.disarmed = True
-            return False
-        acks = {f["op"]: f for f in self.acks.values() if f["ok"]}
-        if not all(op in acks for op in ("LOAD", "ARM", "CLAIM")):
-            return False
-        claim = acks["CLAIM"]["body"]
-        claim_request = next(r for r in self.requests.values() if r["op"] == "CLAIM")["body"]
         if (
-            claim["owner_id"] != claim_request["owner_id"]
-            or not 5000 <= claim["granted_lease_ms"] <= claim_request["lease_ms"]
+            type(self.host_uncertainty_ns) is not int
+            or self.host_uncertainty_ns < 0
+            or not self.running[0] <= now_mono <= self.valid_until(wall_offset)
+            or abs(now_wall - now_mono - wall_offset) > STEP_NS
+            or now_wall + CLOCK_MARGIN_NS < self.start + self.host_uncertainty_ns
         ):
             self.disarmed = True
             return False
-        arm = acks["ARM"]["body"]
-        load = acks["LOAD"]["body"]
-        if arm["job_id"] != self.job["job_id"] or load["job_id"] != self.job["job_id"]:
-            return False
-        if arm["state"] != "armed" or load["state"] != "loaded":
-            return False
-        req = next(r for r in self.requests.values() if r["op"] == "ARM")
-        if arm["start_utc_ns"] != req["body"]["start_utc_ns"]:
-            return False
-        clock = arm["clock"]
-        if (
-            clock["state"] != "synchronized"
-            or clock["leap"] != "normal"
-            or int(clock["uncertainty_ns"]) > 100_000_000
-        ):
-            return False
-        device_now = int(clock["monotonic_now_ns"]) + now_wall - int(clock["utc_now_ns"])
-        if device_now + CLOCK_MARGIN_NS + self.host_uncertainty_ns >= int(
-            claim["expires_monotonic_ns"]
-        ):
-            self.disarmed = True
-            return False
-        start = int(arm["start_utc_ns"])
-        end = start + int(self.job["total_duration_ns"])
-        valid = (
-            start + self.host_uncertainty_ns <= now_wall + CLOCK_MARGIN_NS
-            and end - (now_mono + wall_offset) - CLOCK_MARGIN_NS - self.host_uncertainty_ns
-            >= 2_000_000_000
-        )
-        if not valid:
-            self.disarmed = True
-        return valid
+        return True
 
     def valid_until(self, wall_offset):
-        acks = {f["op"]: f["body"] for f in self.acks.values() if f["ok"]}
-        arm = acks["ARM"]
-        clock = arm["clock"]
-        end = int(arm["start_utc_ns"]) + int(self.job["total_duration_ns"])
-        lease_utc = (
-            int(acks["CLAIM"]["expires_monotonic_ns"])
-            - int(clock["monotonic_now_ns"])
-            + int(clock["utc_now_ns"])
-        )
+        end = self.start + int(self.job["total_duration_ns"])
         return min(
             self.running[0] + FRESH_NS,
             end - wall_offset - CLOCK_MARGIN_NS - self.host_uncertainty_ns - 2_000_000_000,
-            lease_utc - wall_offset - CLOCK_MARGIN_NS - self.host_uncertainty_ns - 1,
         )
 
 
@@ -1000,7 +960,6 @@ def _assess(root, *, offline_fixture=False):
         raise ValueError("Symlink evidence root")
     plan = read(root / "plan.json")
     result = validate_retained(run)
-    t = read(run / "observation/transaction.json")
     initial = read(run / "initial.json")
     final = read(run / "final.json")
     invocation = read(root / "invocation.json")
@@ -1173,7 +1132,7 @@ def _assess(root, *, offline_fixture=False):
     )
     require(
         a.job is not None
-        and a.job["job_id"] == intent["job_id"] == t["job"]["job_id"]
+        and a.job["job_id"] == intent["job_id"]
         and a.boot == intent["boot_id"] == initial["target"]["boot_id"]
         and a.session == intent["session_id"],
         "job/boot/session identity",
@@ -1205,47 +1164,18 @@ def _assess(root, *, offline_fixture=False):
     full = Audit(plan)
     full.feed(raw)
     requests = [(f, stamp) for d, f, stamp, _ in full.frames if d == "out"]
-    counts = dict(collections.Counter(f["op"] for f, _ in requests))
-    require(
-        all(counts.get(k) == 1 for k in ("CLAIM", "LOAD", "ARM", "ABORT", "RELEASE")),
-        "operation counts",
+    counts = dict(
+        collections.Counter(f["method"] for f, _ in requests if f["operation"] == "request")
     )
-    validate_wire_audit(run / "usb-io.jsonl", {t["job"]["job_id"]}, initial["target"])
+    require(set(counts) == {"GET"}, "read-only observation")
+    identifier = intent["job_id"]
+    terminal = final["status"]["job"]
+    require(
+        completed_occurrence(terminal, initial["target"], identifier),
+        "native completion after receiver loss",
+    )
+    validate_wire_audit(run / "usb-io.jsonl", {identifier}, initial["target"], native_records=[])
     validate_management_snapshots(run)
-    aborts = [stamp for f, stamp in requests if f["op"] == "ABORT"]
-    require(len(aborts) == 1 and sent["after_ns"] <= aborts[0], "ABORT after completed signal call")
-    abort_ack = [
-        (f, stamp)
-        for d, f, stamp, _ in full.frames
-        if d == "in" and f.get("type") == "response" and f["op"] == "ABORT"
-    ]
-    require(
-        len(abort_ack) == 1
-        and abort_ack[0][0]["ok"] is True
-        and abort_ack[0][0]["body"] == t["abort"],
-        "ABORT acknowledged and bound",
-    )
-    release = [stamp for f, stamp in requests if f["op"] == "RELEASE"]
-    require(
-        len(release) == 1 and abort_ack[0][1] <= release[0], "RELEASE follows ABORT acknowledgment"
-    )
-    require(
-        any(
-            f.get("event") == "JOB_STATE"
-            and f["body"].get("job_id") == t["job"]["job_id"]
-            and f["body"].get("state") == "aborted"
-            and f["body"].get("output_active") is False
-            and stamp >= aborts[0]
-            for _, f, stamp, _ in full.frames
-        ),
-        "aborted inactive evidence",
-    )
-    require(
-        t.get("cleanup_verified") is True
-        and t.get("completed") is False
-        and t.get("cleanup_status", {}).get("state") == "running",
-        "active transmitter cleanup",
-    )
     require(
         result["outcome"] == "cleanup_failed" and result["cleanup_verified"] is False,
         "honest production classification",
@@ -1254,7 +1184,7 @@ def _assess(root, *, offline_fixture=False):
         settings_match(initial, final) and result["settings_unchanged"] is True,
         "unchanged settings",
     )
-    for status in (t["released_status"], read(run / "final-status.json")):
+    for status in (terminal, read(run / "final-status.json")):
         require(
             status["owner_id"] is None
             and status["output_active"] is False
@@ -1319,7 +1249,7 @@ def _assess(root, *, offline_fixture=False):
         operation_counts=counts,
         execution_kind=kind,
         production_outcome=result["outcome"],
-        transmitter_released=t["cleanup_verified"],
+        transmitter_released=terminal["owner_id"] is None and not terminal["output_active"],
         hardware_state="unassessed" if offline_fixture else "receiver_cleanup_unverified",
         bench_available=None if offline_fixture else False,
         receiver_cleanup="unverified",

@@ -45,16 +45,21 @@ from wsprrypi_qualification.pico_campaign import (
     plan_digest,
     validate_pico_plan,
 )
-from wsprrypi_qualification.pico_clock import uses_holdover, validate_clock_admission
+from wsprrypi_qualification.pico_clock import uses_holdover, validate_native_clock
+from wsprrypi_qualification.pico_event_plan import validate_event_job
 from wsprrypi_qualification.pico_results import settings_match, validate_pico_bundle
+from wsprrypi_qualification.pico_schedule import (
+    NativeExecutionError,
+    accepted_occurrence,
+    completed_occurrence,
+    next_occurrence,
+    occurrence_id,
+)
 from wsprrypi_qualification.pico_serial import PicoCleanupError, PicoUsb, require_supported_platform
 from wsprrypi_qualification.pico_time import TIME_POLICY, ChronyClock, ControllerTimeRefresh
 from wsprrypi_qualification.pico_wire import (
-    MANAGEMENT_REQUEST_TIMEOUT_S,
-    WTP_REQUEST_TIMEOUT_S,
     ManagementClient,
     PicoWireError,
-    WtpClient,
     loads,
 )
 from wsprrypi_qualification.progress import ProgressReporter
@@ -67,7 +72,6 @@ from wsprrypi_qualification.real_capabilities import (
     capability_plan_sha256,
 )
 from wsprrypi_qualification.receiver_calibration import interpret_frequency, validate_live_binding
-from wsprrypi_qualification.wtp_control import WtpControlError, run_transaction, validate_event_job
 
 
 class PicoFixtureError(PicoWireError):
@@ -81,7 +85,7 @@ class PicoMeasurementError(PicoWireError):
 
 
 def _error_outcome(error: BaseException) -> str:
-    if isinstance(error, WtpControlError) and not error.evidence.get("cleanup_verified"):
+    if isinstance(error, PicoCleanupError):
         return "cleanup_failed"
     cause: BaseException | None = error
     seen: set[int] = set()
@@ -90,12 +94,10 @@ def _error_outcome(error: BaseException) -> str:
             return "aborted"
         seen.add(id(cause))
         cause = cause.__cause__
+    if isinstance(error, NativeExecutionError):
+        return "failed"
     if isinstance(error, PicoMeasurementError):
         return error.outcome
-    if isinstance(error, WtpControlError):
-        status = error.evidence.get("status", {})
-        if isinstance(status, dict) and status.get("state") in {"failed", "missed"}:
-            return "failed"
     return "blocked"
 
 
@@ -316,7 +318,8 @@ class PicoLiveAdapter:
                 purpose=self.validation_purpose,
             )
             self.discovery = self.management.connect()
-            self._wtp: WtpClient | None = None
+            self.observed_owner: str | None = None
+            self.observed_job: str | None = None
             self.time_refresh: ControllerTimeRefresh | None = None
             if plan.get("controller_time_refresh") == TIME_POLICY:
                 self.time_refresh = ControllerTimeRefresh(
@@ -371,14 +374,14 @@ class PicoLiveAdapter:
             return
         status = self.management.get("status", "status")
         owner = status["job"]["owner_id"]
-        expected = getattr(self._wtp, "owner_id", None)
+        expected = self.observed_owner
         standalone = status["standalone"]
-        # The product projects an owned WTP job into standalone status too.
+        # The product projects a native job into both status views.
         # Active output is ours only when both projections identify that job.
         owned_output = (
             owner is not None
             and owner == expected
-            and status["job"]["job_id"] is not None
+            and status["job"]["job_id"] == self.observed_job
             and status["job"]["output_active"]
             and standalone["owner_id"] == owner
             and standalone["job_id"] == status["job"]["job_id"]
@@ -387,7 +390,10 @@ class PicoLiveAdapter:
             self.management.hello is None
             or status["job"]["boot_id"] != self.management.hello["target"]["boot_id"]
             or status["standalone"]["boot_id"] != self.management.hello["target"]["boot_id"]
-            or owner != expected
+            or (
+                owner is not None
+                and (owner != expected or status["job"]["job_id"] != self.observed_job)
+            )
             or (standalone["output_active"] and not owned_output)
             or (
                 owner is None
@@ -401,21 +407,25 @@ class PicoLiveAdapter:
             raise PicoWireError("Controller time refresh refuses foreign or unresolved ownership")
         refresh.refresh(owned_job=owner is not None)
 
-    @property
-    def wtp(self) -> WtpClient:
-        if self._wtp is None:
-            raise PicoWireError("Pico WTP requires successful management admission first")
-        return self._wtp
-
-    def start_wtp(self) -> None:
-        self._wtp = WtpClient(AuditedStream(self.usb.open_wtp(self.cancel), self.audit, "wtp"))
-
     def begin_cleanup(self) -> None:
         self.audit.cleaning_up = True
         self.usb.begin_cleanup()
 
     def inactive(self) -> dict[str, Any]:
-        status = self.wtp.request("STATUS", {}, timeout=3)
+        status: dict[str, Any] = self.management.get("status", "status")["job"]
+        deadline = time.monotonic() + 40
+        while (
+            self.audit.cleaning_up
+            and self.observed_owner == "e" * 32
+            and self.management.hello is not None
+            and status["boot_id"] == self.management.hello["target"]["boot_id"]
+            and status["owner_id"] == self.observed_owner
+            and status["job_id"] == self.observed_job
+            and status["state"] in ("armed", "running")
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
+            status = self.management.get("status", "status")["job"]
         if (
             self.management.hello is None
             or status["boot_id"] != self.management.hello["target"]["boot_id"]
@@ -493,47 +503,19 @@ class PicoLiveAdapter:
         mode: str,
         job: dict[str, Any],
         directory: Path,
-        carrier_job: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         directory.mkdir()
         self.audit.cleaning_up = False
         self.usb.begin_operations(self.cancel)
-        acquired_frequency = None
-        if mode == "wspr":
-            if carrier_job is None:
-                raise PicoWireError("WSPR requires its planned carrier acquisition gate")
-            carrier_result = self.observe("tone", carrier_job, directory / "carrier")
-            if carrier_result["outcome"] != "passed":
-                raise PicoMeasurementError(carrier_result["outcome"])
-            # The nested carrier transaction finished its own cleanup. Resume
-            # the parent operation before snapshots, slot waits, and clock input.
-            self.audit.cleaning_up = False
-            self.usb.begin_operations(self.cancel)
-            acquired_frequency = loads((directory / "carrier/carrier.json").read_bytes())[
-                "metrics"
-            ]["strongest_transmitter_added_frequency_hz"]
         snapshot = self.snapshot()
         check_admission(self.plan, snapshot, purpose=self.validation_purpose)
         write_json_new(directory / "before.json", snapshot)
-        hello = self.wtp.request(
-            "HELLO",
-            dict(versions=["WTP/1"], client_name="qualification-harness", client_version="1"),
-        )
+        caps = snapshot["capabilities"]["execution"]
         if (
-            hello["boot_id"] != snapshot["target"]["boot_id"]
-            or hello["device_id"] != snapshot["target"]["device_id"]
-            or hello["firmware_version"] != self.discovery["firmware"]
-        ):
-            raise PicoWireError("WTP and management discovery identities differ")
-        caps = self.wtp.request("CAPS", {})
-        expected_engine = self.plan["configuration"]["pico"]["engine"]
-        if (
-            caps != snapshot["capabilities"]["wtp"]
-            or caps["engine"] != expected_engine
+            caps["engine"] != self.plan["configuration"]["pico"]["engine"]
             or mode not in caps["modes"]
-            or "rf-events/1" not in caps["profiles"]
         ):
-            raise PicoWireError("WTP capabilities differ from selected Pico engine/mode")
+            raise PicoWireError("Requested mode is unavailable on the active native engine")
         validate_event_job(
             job,
             maximum_events=caps["max_events"],
@@ -549,28 +531,28 @@ class PicoLiveAdapter:
         off_plan = self._capture_plan(directory, "rf-off", 2)
         self._capture(off_plan)
         slot: datetime | None = None
-        gps_wspr = mode == "wspr" and self.plan["configuration"]["pico"]["gps_enabled"]
-        if mode == "wspr":
-            # LOAD and the full GPS snapshot can each take several seconds.
-            # Start capture/preparation earlier without moving RF off its slot.
-            capture_lead_ns = 20_000_000_000 if gps_wspr else 8_000_000_000
-            slot_notice_ns = 30_000_000_000 if gps_wspr else 15_000_000_000
-            slot_ns = (
-                math.ceil((time.time_ns() + slot_notice_ns) / 120_000_000_000) * 120_000_000_000
-            )
-            slot = datetime.fromtimestamp(slot_ns / 1e9, UTC)
-            wait_deadline = time.monotonic() + (160 if gps_wspr else 130)
-            while time.time_ns() < slot_ns - capture_lead_ns:
+        planned_start = None
+        planned = None
+        if mode != "tone":
+            row = next(row for row in self.plan["modes"] if row["mode"] == mode)
+            planned = self.management.operations()
+            planned_start = next_occurrence(planned, snapshot["target"], row["specification"])
+            wait_ns = planned_start - time.time_ns()
+            if not 8_000_000_000 <= wait_ns <= 160_000_000_000:
+                raise PicoFixtureError("No native occurrence inside the bounded capture window")
+            if mode == "wspr":
+                slot = datetime.fromtimestamp(planned_start // 120_000_000_000 * 120, UTC)
+            self.observed_owner = "e" * 32
+            self.observed_job = occurrence_id(mode, planned_start)
+            wait_deadline = time.monotonic() + wait_ns / 1e9
+            while time.time_ns() < planned_start - 8_000_000_000:
                 self._service_time()
                 if time.monotonic() >= wait_deadline:
-                    raise PicoFixtureError("Controller UTC moved during WSPR slot preparation")
+                    raise PicoFixtureError("Clock moved during native occurrence preparation")
                 if self.cancel.wait(0.1):
-                    raise InterruptedError("Pico controller cancelled before WSPR acquisition")
-        prepared_gps_start = slot is None and self.plan["configuration"]["pico"]["gps_enabled"]
-        quiet_allowance = 30 if prepared_gps_start else 20
-        duration = 140 if mode == "wspr" else int(job["total_duration_ns"]) / 1e9 + quiet_allowance
+                    raise InterruptedError("Native schedule observation cancelled")
+        duration = int(job["total_duration_ns"]) / 1e9 + 20
         capture_plan = self._capture_plan(directory, "rf-on", duration)
-        capture_requested_monotonic = time.monotonic()
         future = self.pool.submit(self._capture, capture_plan)
         self.futures.append(future)
         incomplete = Path(str(capture_plan.output_path) + ".incomplete")
@@ -611,7 +593,9 @@ class PicoLiveAdapter:
                 capture_plan.sample_rate_hz,
                 capture_plan.center_frequency_hz,
                 p["frequency_hz"],
-                p["frequency_hz"] - p["shift_hz"] if mode in {"fskcw", "dfcw"} else None,
+                p["frequency_hz"] + (1 if mode == "dfcw" else -1) * p["shift_hz"]
+                if mode in {"fskcw", "dfcw"}
+                else None,
                 1000,
                 2,
                 10,
@@ -632,162 +616,15 @@ class PicoLiveAdapter:
                 directory / "readiness.json",
                 dict(prefix=artifact(prefix_path), noise=noise, output_active=False),
             )
-            if (
-                slot is not None
-                and time.time_ns() > int(slot.timestamp()) * 1_000_000_000 - 3_000_000_000
-            ):
-                raise PicoFixtureError("WSPR setup missed the five-second pre-slot capture margin")
-            start_ns = (
-                int(slot.timestamp() * 1e9) + 2_000_000_000
-                if slot
-                else _non_wspr_start_ns(
-                    time.time_ns(), self.plan["configuration"]["pico"]["gps_enabled"]
-                )
-            )
-
-            load_gps: list[dict[str, Any]] = []
-
-            loaded_job_id = ""
-
-            def after_load(job_id: str) -> None:
-                nonlocal loaded_job_id
-                loaded_job_id = job_id
-
-            def before_load() -> None:
-                if self.plan["configuration"]["pico"]["automatic_correction"]:
-                    value = self.management.get("gps", "gps")
-                    if value["target"] != snapshot["target"]:
-                        raise PicoWireError("GPS target changed before LOAD")
-                    write_json_new(directory / "load-gps-before.json", value)
-                    load_gps.append(value)
-
-            def before_arm() -> dict[str, Any]:
-                if self.plan["configuration"]["pico"]["automatic_correction"]:
-                    gps = self.management.get("gps", "gps")
-                    write_json_new(directory / "load-gps-after.json", gps)
-                    load_gps.append(gps)
-                if gps_wspr:
-                    # Preserve the immediate post-LOAD GPS input above; defer
-                    # only the general snapshot until the bounded ARM window.
-                    _wait_for_arm_preparation(start_ns, ready, self.cancel)
-                value = self.snapshot()
-                write_json_new(directory / "prepared.json", value)
-                check_admission(self.plan, value, owned=True, purpose=self.validation_purpose)
-                check_prepared_correction(
-                    self.plan,
-                    value,
-                    [snapshot["gps"], value["gps"]],
-                    job_id=loaded_job_id,
-                    load_bracket=load_gps,
-                    purpose=self.validation_purpose,
-                    owner_id=getattr(self.wtp, "owner_id", None),
-                )
-                if uses_holdover(self.plan):
-                    # Acquisition may be reacquiring while the retained clock
-                    # and the correction frozen by LOAD remain usable.
-                    # Bound collection by the existing capture/ARM interval.
-                    deadline = capture_requested_monotonic + duration
-                    if slot is not None:
-                        deadline = min(
-                            deadline,
-                            time.monotonic()
-                            + (start_ns - time.time_ns() - int(caps["minimum_arm_lead_ns"])) / 1e9,
-                        )
-                    source_before_id = self.management.resource_request_ids["ntp-observations"]
-                    started = time.monotonic_ns()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise PicoFixtureError(
-                            "Clock collection missed the existing preparation bound"
-                        )
-                    clock = self.wtp.request(
-                        "GET_CLOCK", {}, timeout=min(remaining, WTP_REQUEST_TIMEOUT_S)
-                    )
-                    clock_id = f"{self.wtp.sequence:032x}"
-                    source_after = self.management.get(
-                        "ntp-observations",
-                        "diagnostic",
-                        deadline=min(deadline, time.monotonic() + MANAGEMENT_REQUEST_TIMEOUT_S),
-                    )
-                    evidence = dict(
-                        schema_version=1,
-                        target=value["target"],
-                        job_id=loaded_job_id,
-                        clock=clock,
-                        capabilities=caps,
-                        maximum_start_uncertainty_ns=caps["maximum_arm_uncertainty_ns"],
-                        source_before=value["ntp-observations"],
-                        source_after=source_after,
-                        clock_request_id=clock_id,
-                        source_before_id=source_before_id,
-                        source_after_id=self.management.resource_request_ids["ntp-observations"],
-                        started_monotonic_ns=str(started),
-                        completed_monotonic_ns=str(time.monotonic_ns()),
-                    )
-                    write_json_new(directory / "clock-admission.json", evidence)
-                    validate_clock_admission(
-                        evidence,
-                        value,
-                        dict(
-                            job=dict(job_id=loaded_job_id),
-                            hello=hello,
-                        ),
-                    )
-                    gps = value["gps"]["runtime"]
-                    acquisition = tuple(
-                        gps[key] for key in ("serial_present", "pps_present", "time_valid")
-                    )
-                    health = (clock["state"], *acquisition, gps["error"])
-                    if health != getattr(self, "_clock_health", None):
-                        self.reporter.emit(
-                            "clock",
-                            "verified",
-                            (
-                                f"GPS clock {clock['state']}; "
-                                f"source age {clock['sync_age_ns']} ns; "
-                                f"uncertainty {clock['uncertainty_ns']} ns; acquisition "
-                                + (
-                                    gps["error"]
-                                    or ("current" if all(acquisition) else "not current")
-                                )
-                                + f"; serial/PPS/time={acquisition}"
-                            ),
-                            mode=mode.upper(),
-                        )
-                        self._clock_health = health
-                return dict(value["ntp-observations"])
-
             self.jobs_attempted = True
-            record = run_transaction(
-                self.wtp,
-                job,
-                device_id=snapshot["target"]["device_id"],
-                start_utc_ns=start_ns,
-                before_arm=before_arm,
-                receiver_ready=ready,
-                verify_inactive=self.inactive,
-                wall_ns=time.time_ns,
-                monotonic=time.monotonic,
-                expected_boot_id=snapshot["target"]["boot_id"],
-                maximum_events=caps["max_events"],
-                maximum_duration_ns=int(caps["max_job_duration_ns"]),
-                maximum_start_uncertainty_ns=int(caps["maximum_arm_uncertainty_ns"]),
-                minimum_arm_lead_ns=int(caps["minimum_arm_lead_ns"]),
-                maximum_arm_ahead_ns=min(9_000_000_000, int(caps["maximum_arm_ahead_ns"])),
-                before_cleanup=self.begin_cleanup,
-                before_load=before_load,
-                after_load=after_load,
-                select_start_utc_ns=(
-                    lambda: _prepared_non_wspr_start_ns(job, duration, capture_requested_monotonic)
+            if mode == "tone":
+                record = self.observe_tones(job, snapshot, ready)
+            else:
+                assert planned is not None and planned_start is not None
+                record = self.observe_schedule(
+                    job, snapshot, planned, planned_start, ready, directory
                 )
-                if prepared_gps_start
-                else None,
-            )
-            start_ns = int(record["start_utc_ns"])
-            if not record["completed"] or not record["cleanup_verified"]:
-                raise WtpControlError(
-                    "Pico transaction did not complete with verified cleanup", record
-                )
+            start_ns = record["start_utc_ns"]
             future.result(timeout=max(1, capture_plan.maximum_elapsed_s))
             metadata = load_capture_metadata(capture_plan.metadata_path)
             if metadata.retained_capture_start_utc is None:
@@ -803,11 +640,7 @@ class PicoLiveAdapter:
                 off_plan,
                 slot,
                 pre_quiet,
-                acquired_frequency,
             )
-        except WtpControlError as error:
-            record = error.evidence
-            raise
         finally:
             if not future.done():
                 self.cancel.set()
@@ -828,6 +661,152 @@ class PicoLiveAdapter:
                 )
             if record is not None:
                 write_json_new(directory / "transaction.json", record)
+
+    def observe_schedule(
+        self,
+        job: dict[str, Any],
+        before: dict[str, Any],
+        planned: dict[str, Any],
+        start: int,
+        ready: Callable[[], None],
+        directory: Path,
+    ) -> dict[str, Any]:
+        target = before["target"]
+        deadline = time.monotonic() + int(job["total_duration_ns"]) / 1e9 + 15
+        accepted = None
+        identifier = ""
+        while time.monotonic() < deadline:
+            ready()
+            current = self.management.operations()
+            state = current["job"]["state"]
+            if state in {"armed", "running"}:
+                identifier = accepted_occurrence(current, target, job, start)
+                if accepted is None:
+                    accepted = current
+                    self.observed_owner = current["job"]["owner_id"]
+                    prepared = self.snapshot()
+                    if prepared["revision"] != before["revision"]:
+                        raise PicoWireError("Schedule configuration changed during execution")
+                    check_prepared_correction(
+                        self.plan,
+                        prepared,
+                        [before["gps"], prepared["gps"]],
+                        job_id=identifier,
+                        owner_id=self.observed_owner,
+                        load_bracket=[before["gps"], prepared["gps"]],
+                        purpose=self.validation_purpose,
+                    )
+                    if uses_holdover(self.plan):
+                        validate_native_clock(current, before, prepared)
+                    write_json_new(directory / "prepared.json", prepared)
+            elif accepted is not None:
+                finished = self.management.get("status", "status")["job"]
+                if completed_occurrence(finished, target, identifier):
+                    self.observed_owner = None
+                    return dict(
+                        kind="native_schedule",
+                        planned=planned,
+                        accepted=accepted,
+                        terminal=finished,
+                        job_id=identifier,
+                        start_utc_ns=start,
+                        released_status=self.inactive(),
+                    )
+            if self.cancel.wait(0.1):
+                raise InterruptedError("Native schedule observation cancelled")
+        raise PicoFixtureError("Native occurrence or its terminal record was unavailable")
+
+    def observe_tones(
+        self, job: dict[str, Any], before: dict[str, Any], ready: Callable[[], None]
+    ) -> dict[str, Any]:
+        engine = self.plan["configuration"]["pico"]["engine"]
+        drive = (
+            before["si5351"]["boot_active"]["drive_ma"]
+            if engine == "si5351"
+            else before["status"]["standalone"]["boot_gpio_drive_ma"]
+        )
+        receipts = []
+        first_start = None
+        for event in job["events"]:
+            if not event["rf_on"]:
+                continue
+            ready()
+            tone = dict(
+                engine=engine,
+                carrier_hz=int(event["frequency_nhz"]) // 10**9,
+                duration_ms=int(event["duration_ns"]) // 10**6,
+            )
+            if first_start is not None:
+                wanted = first_start + int(event["offset_ns"])
+                while time.time_ns() < wanted - 1_000_000_000:
+                    ready()
+                    if self.cancel.wait(0.05):
+                        raise InterruptedError("Finite Test Tone cancelled")
+            review = self.management.tone_request(
+                "review", dict(tone=dict(tone, proposed_drive_ma=drive))
+            )
+            if (
+                review["admission"] != "ready"
+                or review["requires_restart"]
+                or review["boot_drive_ma"] != drive
+            ):
+                raise PicoWireError("Finite Test Tone review refused this carrier or drive")
+            rid = uuid.uuid4().hex
+            deadline = time.monotonic() + tone["duration_ms"] / 1000 + 10
+            try:
+                started = self.management.tone_request(
+                    "start",
+                    dict(request_id=rid, tone=dict(tone, expected_drive_ma=drive)),
+                    revision=review["assessment_revision"],
+                )
+                self.observed_owner = self.observed_job = started["job"]["job_id"]
+                while True:
+                    status = self.management.tone_status(rid)
+                    actual = status["job"]
+                    if actual["job_id"] != self.observed_owner:
+                        raise PicoWireError("Finite Test Tone identity changed")
+                    if actual["phase"] == "terminal":
+                        break
+                    ready()
+                    if time.monotonic() >= deadline:
+                        raise PicoFixtureError("Finite Test Tone terminal receipt deadline")
+                    if self.cancel.wait(0.05):
+                        raise InterruptedError("Finite Test Tone cancelled")
+                if (
+                    actual["outcome"] != "completed"
+                    or actual["recovery_required"]
+                    or not actual["output_inactive_confirmed"]
+                    or status["current"]["output_active"]
+                ):
+                    raise PicoFixtureError("Finite Test Tone completion or inactivity unconfirmed")
+                receipts.append(dict(review=review, started=started, terminal=status))
+                if first_start is None:
+                    first_start = int(actual["scheduled_utc_ns"])
+            except BaseException as primary:
+                self.begin_cleanup()
+                # Reconcile even when the Start ACK was lost. Never repeat Start.
+                observed = self.management.tone_status(rid)
+                actual = observed["job"]
+                if actual["phase"] != "terminal":
+                    observed = self.management.tone_request(
+                        "stop", dict(job_id=actual["job_id"]), revision=actual["control_revision"]
+                    )
+                if (
+                    not observed["job"]["output_inactive_confirmed"]
+                    or observed["current"]["output_active"]
+                ):
+                    raise PicoFixtureError("Finite Test Tone cleanup unconfirmed") from primary
+                raise
+            finally:
+                self.observed_owner = None
+        if first_start is None:
+            raise PicoFixtureError("Finite Test Tone plan has no carrier interval")
+        return dict(
+            kind="finite_test_tone",
+            receipts=receipts,
+            start_utc_ns=first_start,
+            released_status=self.inactive(),
+        )
 
     def analyze(
         self,
@@ -1069,7 +1048,6 @@ def run_pico_campaign(
             write_json_new(output / "plan.json", plan, schema_name="pico-campaign-plan.schema.json")
             check_admission(plan, initial)
             write_json_new(output / "usb-topology.json", adapter.usb.identity)
-            adapter.start_wtp()
             for row in plan["modes"]:
                 entry: dict[str, Any] = dict(
                     mode=row["mode"], observations=[], outcome="inconclusive"
@@ -1094,7 +1072,6 @@ def run_pico_campaign(
                             row["mode"],
                             job,
                             output / f"{row['mode']}-{number}-{index + 1}",
-                            carrier_job=row["carrier_job"],
                         )
                         observation["frames"].append(measured)
                         if measured["outcome"] != "passed":

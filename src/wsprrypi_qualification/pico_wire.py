@@ -105,7 +105,10 @@ def _validator(contract: str, definition: str | None) -> Any:
         type_checker=checker,
     )
     registry = Registry()
-    for name in ("control", "wtp", "observation", "network-diagnostics", "rf-calibration"):
+    dependencies = ["control", "observation", "network-diagnostics", "rf-calibration"]
+    if contract in {"wtp", "clock-admission"}:
+        dependencies.append("wtp")
+    for name in dependencies:
         filename = f"pico-{name}.schema.json"
         resource_schema = loads(
             files("wsprrypi_qualification.schemas").joinpath(filename).read_bytes()
@@ -346,6 +349,8 @@ class ManagementClient:
         path: str,
         *,
         method: str = "GET",
+        if_match: str = "",
+        expected_status: int = 200,
         body: dict[str, Any] | None = None,
         deadline: float | None = None,
         observed: Callable[[], None] | None = None,
@@ -360,7 +365,7 @@ class ManagementClient:
                 method=method,
                 path=path,
                 body="" if body is None else encode(body).decode(),
-                if_match="",
+                if_match=if_match,
             ),
             deadline,
         )
@@ -377,7 +382,7 @@ class ManagementClient:
                 or loads(ack["body"]) != {"acknowledged": True}
             ):
                 raise PicoWireError("UMP1 resource ACK unconfirmed")
-        if response["status"] != 200:
+        if response["status"] != expected_status:
             raise PicoWireError("Required Pico operation refused: " + path)
         self.etags[path.rsplit("/", 1)[-1]] = response["etag"]
         return loads(response["body"])
@@ -395,6 +400,170 @@ class ManagementClient:
             validate_contract(value, "control", definition)
             if value.get("contract") != "Wsprry-Control/1":
                 raise PicoWireError("Control resource omitted its current contract")
+        return value
+
+    def operations(self) -> dict[str, Any]:
+        value = self._request("/api/control/v1/operations")
+        fields = {
+            "contract",
+            "schema",
+            "target",
+            "job",
+            "accepted",
+            "standalone",
+            "message_schedule",
+            "next_wspr_start_utc_ns",
+            "correction",
+            "reset_allowed",
+            "network",
+            "transport",
+        }
+        if (
+            self.hello is None
+            or set(value) != fields
+            or value["schema"] != "operations"
+            or value["target"] != self.hello["target"]
+            or type(value["reset_allowed"]) is not bool
+        ):
+            raise PicoWireError("Invalid native operations document or target")
+        validate_contract(
+            {key: value[key] for key in ("contract", "job", "standalone", "network", "transport")},
+            "control",
+            "status",
+        )
+        if any(
+            value[key]["boot_id"] != value["target"]["boot_id"] for key in ("job", "standalone")
+        ):
+            raise PicoWireError("Native operations status boot differs")
+        validate_diagnostic(
+            dict(
+                value["message_schedule"],
+                contract=value["contract"],
+                schema="message-schedule",
+                target=value["target"],
+                writable=False,
+            )
+        )
+        accepted = value["accepted"]
+        if accepted is not None:
+            if (
+                not isinstance(accepted, dict)
+                or set(accepted)
+                != {
+                    "mode",
+                    "duration_ns",
+                    "start_utc_ns",
+                    "event_count",
+                    "frequencies_nhz",
+                    "frequencies_truncated",
+                    "message",
+                }
+                or accepted["mode"] not in ("tone", "wspr", "qrss", "dfcw", "fskcw")
+                or type(accepted["event_count"]) is not int
+                or accepted["event_count"] < 1
+                or type(accepted["frequencies_truncated"]) is not bool
+                or not isinstance(accepted["frequencies_nhz"], list)
+            ):
+                raise PicoWireError("Invalid accepted native frame")
+            for frequency in accepted["frequencies_nhz"]:
+                wire_uint64(frequency)
+            wire_uint64(accepted["duration_ns"])
+            if accepted["start_utc_ns"] is not None:
+                wire_uint64(accepted["start_utc_ns"])
+            message = accepted["message"]
+            if accepted["mode"] in ("qrss", "fskcw", "dfcw"):
+                if (
+                    not isinstance(message, dict)
+                    or set(message)
+                    != {
+                        "text",
+                        "frequency_nhz",
+                        "space_frequency_nhz",
+                        "dot_ns",
+                        "dash_ns",
+                        "repeat_gap_ns",
+                        "repeat_count",
+                    }
+                    or not isinstance(message["text"], str)
+                    or type(message["repeat_count"]) is not int
+                    or message["repeat_count"] < 1
+                ):
+                    raise PicoWireError("Invalid accepted keyed message")
+                for key in (
+                    "frequency_nhz",
+                    "space_frequency_nhz",
+                    "dot_ns",
+                    "dash_ns",
+                    "repeat_gap_ns",
+                ):
+                    wire_uint64(message[key])
+            elif message is not None:
+                raise PicoWireError("Unexpected keyed message in accepted native frame")
+        selection = _validator("rf-calibration", None)
+        if not selection.evolve(schema=selection.schema["properties"]["selection"]).is_valid(
+            value["correction"]
+        ):
+            raise PicoWireError("Invalid native operations correction")
+        if value["next_wspr_start_utc_ns"] is not None:
+            wire_uint64(value["next_wspr_start_utc_ns"])
+        self.resource_request_ids["operations"] = self.sequence
+        return value
+
+    def tone_request(
+        self, operation: str, fields: dict[str, Any], *, revision: str = ""
+    ) -> dict[str, Any]:
+        if self.hello is None or operation not in {"review", "start", "stop"}:
+            raise PicoWireError("Finite Test Tone requires a bound management session")
+        if bool(revision) != (operation in {"start", "stop"}):
+            raise PicoWireError("Finite Test Tone revision mismatch")
+        target = self.hello["target"]
+        body = dict(
+            fields, contract="Wsprry-Control/1", schema="test-tone-" + operation, target=target
+        )
+        validate_contract(body, "control", "test-tone-" + operation + "-request")
+        value = self._request(
+            "/api/control/v1/test-tone/" + operation,
+            method="POST",
+            body=body,
+            if_match=revision,
+            expected_status=202 if operation == "start" else 200,
+        )
+        definition = "test-tone-review-read" if operation == "review" else "test-tone-status"
+        validate_contract(value, "control", definition)
+        if target != value["target"]:
+            raise PicoWireError("Finite Test Tone reply belongs to another device or boot")
+        if operation == "review":
+            if value["assessment_revision"] != self.etags[operation]:
+                raise PicoWireError("Finite Test Tone assessment revision differs")
+        else:
+            job = value["job"]
+            key = "request_id" if operation == "start" else "job_id"
+            if (
+                value["receipt"] != "known"
+                or job is None
+                or job[key] != fields[key]
+                or job["control_revision"] != self.etags[operation]
+            ):
+                raise PicoWireError("Finite Test Tone receipt differs from the requested operation")
+        return value
+
+    def tone_status(self, request_id: str) -> dict[str, Any]:
+        if self.hello is None or not _identifier(request_id):
+            raise PicoWireError("Invalid finite Test Tone status selector")
+        target = self.hello["target"]
+        selector = (
+            f"test-tone/status?device_id={target['device_id']}"
+            f"&boot_id={target['boot_id']}&request_id={request_id}"
+        )
+        value = self.get(selector, "test-tone-status")
+        job = value["job"]
+        if (
+            value["target"] != target
+            or value["receipt"] != "known"
+            or job is None
+            or job["request_id"] != request_id
+        ):
+            raise PicoWireError("Finite Test Tone status has no matching receipt")
         return value
 
     def time_sample(self, deadline: float, observed: Callable[[], None]) -> dict[str, Any]:

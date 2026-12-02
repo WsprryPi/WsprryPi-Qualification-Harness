@@ -131,6 +131,8 @@ def _validate_wire_audit(
     target: dict[str, Any],
     time_evidence: Path | None = None,
     clock_admissions: list[dict[str, Any]] | None = None,
+    native_records: list[dict[str, Any]] | None = None,
+    snapshot_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None = None,
 ) -> None:
     raw = path.read_bytes()
     if not raw.endswith(b"\n"):
@@ -164,6 +166,8 @@ def _validate_wire_audit(
         ):
             raise PicoWireError("USB evidence shape or sequence differs")
         carrier, phase = record["carrier"], record["phase"]
+        if native_records is not None and carrier != "management":
+            raise PicoWireError("Native campaign used a foreign carrier")
         if carrier not in {"wtp", "management"} or int(record["monotonic_ns"]) < previous_ns:
             raise PicoWireError("USB evidence carrier or time ordering differs")
         previous_ns = int(record["monotonic_ns"])
@@ -205,10 +209,8 @@ def _validate_wire_audit(
     if any(m["type"] != "request" for m in outgoing):
         raise PicoWireError("Outgoing WTP is not a request")
     requests = {m["request_id"]: m for m in outgoing}
-    if (
-        len(requests) != len(outgoing)
-        or not outgoing
-        or len({m["session_id"] for m in outgoing + incoming}) != 1
+    if len(requests) != len(outgoing) or (
+        bool(outgoing or incoming) and len({m["session_id"] for m in outgoing + incoming}) != 1
     ):
         raise PicoWireError("WTP evidence request/session identity differs")
     responses = [m for m in incoming if m["type"] == "response"]
@@ -217,7 +219,7 @@ def _validate_wire_audit(
     for message in responses:
         if not message["ok"] or message["op"] != requests[message["request_id"]]["op"]:
             raise PicoWireError("WTP response refuses or mismatches its request")
-    for operation in ("LOAD", "ARM"):
+    for operation in () if native_records is not None else ("LOAD", "ARM"):
         ids = [m["body"]["job_id"] for m in outgoing if m["op"] == operation]
         if set(ids) != job_ids or len(ids) != len(job_ids):
             raise PicoWireError("USB audit contains missing, repeated, or unrecorded RF jobs")
@@ -228,6 +230,16 @@ def _validate_wire_audit(
     session = received[0]["session"]
     awaiting_ack = False
     time_exchanges: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    evidence_reads: list[tuple[str, dict[str, Any]]] = []
+    tone_starts: set[str] = set()
+    observed_times = {
+        q["id"]: int(record["monotonic_ns"])
+        for record in records
+        if record["phase"] == "write_requested" and record["carrier"] == "management"
+        for q in _frames(bytes.fromhex(record["data_hex"]), "management", "out")
+        if q["operation"] == "request"
+    }
+    native_intervals: dict[str, list[int]] = {}
     for index, (request, response) in enumerate(zip(sent, received, strict=True)):
         operation = request["operation"]
         if operation != ("hello" if index == 0 else "ack" if awaiting_ack else "request"):
@@ -242,7 +254,17 @@ def _validate_wire_audit(
             response["id"] != request["id"]
             or response["target"] != target
             or response["session"] != session
-            or response["status"] != 200
+            or (
+                operation != "hello"
+                and (request["target"] != target or request["session"] != session)
+            )
+            or response["status"]
+            != (
+                202
+                if native_records is not None
+                and request.get("path") == "/api/control/v1/test-tone/start"
+                else 200
+            )
         ):
             raise PicoWireError("Management response binding differs")
         if request["operation"] == "request":
@@ -250,8 +272,56 @@ def _validate_wire_audit(
                 time_exchanges.append((request, response))
                 if time_evidence is None:
                     raise PicoWireError("USB time observations lack bound host-clock evidence")
-            if request["method"] != "GET" and (
-                request["method"] != "POST" or request["path"] != "/api/usb/v1/time/submit"
+            resource_path = request["path"]
+            data = loads(response["body"])
+            tone_action = resource_path.removeprefix("/api/control/v1/test-tone/")
+            finite_tone = native_records is not None and tone_action in {"review", "start", "stop"}
+            if native_records is not None:
+                evidence_reads.append((resource_path, data))
+                if request["method"] == "POST" and finite_tone:
+                    body = loads(request["body"])
+                    validate_contract(body, "control", "test-tone-" + tone_action + "-request")
+                    if body["target"] != target or data["target"] != target:
+                        raise PicoWireError("Test Tone exchange belongs to another target")
+                    if tone_action == "start":
+                        job = data["job"]
+                        if (
+                            job["job_id"] in tone_starts
+                            or job["request_id"] != body["request_id"]
+                            or job["admission_revision"] != request["if_match"]
+                            or any(
+                                body["tone"][key] != job[key]
+                                for key in ("duration_ms", "carrier_hz", "engine")
+                            )
+                            or body["tone"]["expected_drive_ma"] != job["boot_drive_ma"]
+                        ):
+                            raise PicoWireError(
+                                "Test Tone start was repeated or its binding differs"
+                            )
+                        tone_starts.add(job["job_id"])
+                    if tone_action == "stop":
+                        raise PicoWireError("Passing capture contains an interrupted Test Tone")
+                if resource_path == "/api/control/v1/operations":
+                    observed_job = data["job"]
+                elif resource_path.startswith("/api/control/v1/test-tone/") and data.get("job"):
+                    observed_job = dict(
+                        job_id=data["job"]["job_id"], state=data["job"]["native_state"]
+                    )
+                else:
+                    observed_job = {}
+                identifier = observed_job.get("job_id")
+                if identifier in job_ids and observed_job.get("state") in {
+                    "armed",
+                    "running",
+                    "complete",
+                }:
+                    now = observed_times[request["id"]]
+                    interval = native_intervals.setdefault(identifier, [now, now])
+                    interval[1] = now
+            if (
+                request["method"] != "GET"
+                and not (finite_tone and request["method"] == "POST")
+                and (request["method"] != "POST" or request["path"] != "/api/usb/v1/time/submit")
             ):
                 raise PicoWireError("Pico campaign contains a forbidden settings mutation")
         if request["operation"] == "ack" and (
@@ -260,6 +330,61 @@ def _validate_wire_audit(
         ):
             raise PicoWireError("Management delivery ACK is unconfirmed")
 
+    if native_records is not None:
+        expected_starts = set()
+
+        def require_reply(path: str, value: dict[str, Any]) -> None:
+            if (path, value) not in evidence_reads:
+                raise PicoWireError("Native transaction differs from the USB response bytes")
+
+        for record in native_records:
+            if record["kind"] == "native_schedule":
+                for field in ("planned", "accepted"):
+                    require_reply("/api/control/v1/operations", record[field])
+                if snapshot_pairs is not None:
+                    before, prepared = snapshot_pairs[record["job_id"]]
+                    planned_at = evidence_reads.index(
+                        ("/api/control/v1/operations", record["planned"])
+                    )
+                    accepted_at = evidence_reads.index(
+                        ("/api/control/v1/operations", record["accepted"]), planned_at + 1
+                    )
+                    for snapshot, exchanges in (
+                        (before, evidence_reads[:planned_at]),
+                        (prepared, evidence_reads[accepted_at + 1 :]),
+                    ):
+                        for resource in (
+                            "gps",
+                            "rf-calibration",
+                            "capabilities",
+                            "ntp-observations",
+                            "status",
+                            "config",
+                        ):
+                            if ("/api/control/v1/" + resource, snapshot[resource]) not in exchanges:
+                                raise PicoWireError(
+                                    "Native snapshot differs from its USB observations"
+                                )
+                for field in ("terminal", "released_status"):
+                    if not any(
+                        path == "/api/control/v1/status"
+                        and all(record[field].get(k) == v for k, v in value["job"].items())
+                        for path, value in evidence_reads
+                    ):
+                        raise PicoWireError("Native terminal evidence differs from USB status")
+            else:
+                for receipt in record["receipts"]:
+                    require_reply("/api/control/v1/test-tone/review", receipt["review"])
+                    require_reply("/api/control/v1/test-tone/start", receipt["started"])
+                    rid = receipt["started"]["job"]["request_id"]
+                    require_reply(
+                        f"/api/control/v1/test-tone/status?device_id={target['device_id']}&boot_id={target['boot_id']}&request_id={rid}",
+                        receipt["terminal"],
+                    )
+                    expected_starts.add(receipt["started"]["job"]["job_id"])
+        if expected_starts != tone_starts or set(native_intervals) != job_ids:
+            raise PicoWireError("Native job coverage differs from USB evidence")
+        owned_intervals = [(first, last) for first, last in native_intervals.values()]
     if awaiting_ack:
         raise PicoWireError("Management delivery remains unacknowledged")
     if clock_admissions is not None:
@@ -367,8 +492,12 @@ def validate_wire_audit(
     *,
     time_evidence: Path | None = None,
     clock_admissions: list[dict[str, Any]] | None = None,
+    native_records: list[dict[str, Any]] | None = None,
+    snapshot_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None = None,
 ) -> None:
     try:
-        _validate_wire_audit(path, job_ids, target, time_evidence, clock_admissions)
+        _validate_wire_audit(
+            path, job_ids, target, time_evidence, clock_admissions, native_records, snapshot_pairs
+        )
     except (KeyError, TypeError, IndexError, OverflowError, struct.error, UnicodeError) as error:
         raise PicoWireError("Malformed Pico USB evidence") from error

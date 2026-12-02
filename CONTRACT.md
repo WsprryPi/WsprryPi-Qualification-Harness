@@ -92,26 +92,9 @@ The harness provides:
     Portable planning supports all control hosts; live USB requires native macOS
     or Linux with the selected USB device and SDR on the same host.
 
-Pico persisted settings remain read-only during a campaign. An explicitly
-selected controller-UTC route maintains bounded, qualified runtime time
-observations through the same owned USB management client. The coordinator
-refreshes them during preparation, slot waits, and running jobs; it does not
-freeze a setup-time sample, change NTP/GPS settings, or compete for USB
-ownership. Host qualification, transfer uncertainty, identity, ACKs, refresh
-coverage, and the fixed time-observation POST are retained and independently
-validated. Other management mutations remain forbidden. SNTP and GPS continue
-their normal arbitration and updates without being stopped for measurement.
+Pico campaigns use the selected board's USB Management interface. A keyed or WSPR observation follows an occurrence of the matching saved native schedule. The Pico selects the start, freezes the applied RF correction, and owns execution. The observer binds the expected UTC occurrence to the accepted native job and its terminal record. Test Tone uses finite review, revision-bound start, status, and stop. Saved station settings remain operator-owned.
 
-New GPS-selected Pico plans bind a clock-admission policy separately from
-input-acquisition health. Temporary loss of fresh UTC/PPS pairing does not revoke
-an otherwise usable retained clock or a valid job-frozen RF correction. The
-coordinator retains a near-ARM WTP GET_CLOCK response, bracketed source
-observations, and actual advertised/requested limits. Independent validation
-correlates those records with the sealed USB audit and accepted ARM. Expired or
-unusable clock authority, source disagreement, raw-clock faults, invalid
-calibration, and unverified cleanup still prevent qualification. Acquisition
-status and recovery remain operator-visible. Historical plans retain their
-original admission semantics; no stopped result is retroactively qualified.
+A controller-UTC campaign can submit qualified runtime time samples using the same management client. Source arbitration continues on the Pico. GPS-selected campaigns check the accepted job's clock state, age, uncertainty, source observations, and advertised holdover limits independently of oscillator correction. The sealed byte audit, capture, independent analysis, and confirmed quiescence support the resulting observation.
 
 The keyed schema/validator layer is validation-only: it exposes no process,
 transport, receiver, transmitter, service, or RF operation. Its three

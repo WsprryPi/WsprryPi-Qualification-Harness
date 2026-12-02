@@ -1,10 +1,61 @@
 {
+  "status": {
+    "contract": "Wsprry-Control/1",
+    "job": {
+      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "state": "empty",
+      "output_active": false,
+      "owner_id": null,
+      "job_id": null,
+      "terminal_records": []
+    },
+    "standalone": {
+      "ok": true,
+      "configured": false,
+      "enabled": false,
+      "allow_unqualified_frequency": false,
+      "allow_non_amateur_frequency": false,
+      "gpio_drive_ma": 12,
+      "boot_gpio_drive_ma": 12,
+      "suspended": false,
+      "expires_utc_s": 0,
+      "owner_id": null,
+      "job_id": null,
+      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "utc_now_ns": "0",
+      "monotonic_now_ns": "302370731894708",
+      "sync_age_ns": "18446744073709551615",
+      "station": null,
+      "schedules": [],
+      "schedule_dial_frequency_nhz": null,
+      "frequency_required": true,
+      "engine": "inhibited-no-rf",
+      "storage_healthy": true,
+      "reboot_required": false,
+      "watermark_utc_ns": "0",
+      "clock_state": "unsynchronized",
+      "uncertainty_ns": "18446744073709551615",
+      "state": "empty",
+      "last_error": null,
+      "last_job": "",
+      "wspr_frame": 0,
+      "wspr_frames": 0,
+      "wspr_pair_pending": false,
+      "output_active": false
+    },
+    "network": {
+      "enabled": false,
+      "link_status": 0,
+      "ipv4": "0.0.0.0",
+      "configured_hostname": "pico-usb.local",
+      "mdns_state": "unconfigured",
+      "mdns_reason": ""
+    },
+    "transport": null
+  },
   "capabilities": {
     "contract": "Wsprry-Control/1",
-    "wtp": {
-      "profiles": [
-        "rf-events/1"
-      ],
+    "execution": {
       "modes": [
         "wspr",
         "qrss",
@@ -20,20 +71,13 @@
           "maximum_nhz": "18446744073709551615"
         }
       ],
-      "max_payload_bytes": 65536,
       "max_events": 512,
       "max_job_duration_ns": "86400000000000",
       "minimum_arm_lead_ns": "100000000",
       "maximum_arm_ahead_ns": "604800000000000",
       "maximum_arm_uncertainty_ns": "1000000",
       "maximum_holdover_age_ns": "0",
-      "output_disable_timeout_ns": "100000000",
-      "minimum_lease_ms": 5000,
-      "maximum_lease_ms": 60000,
-      "response_cache_entries": 8,
-      "response_cache_ttl_seconds": 300,
-      "terminal_record_entries": 8,
-      "terminal_record_ttl_seconds": 3600
+      "output_disable_timeout_ns": "100000000"
     },
     "logging": {
       "schema": "logging",
@@ -82,7 +126,20 @@
     },
     "filter_selector": {
       "schema": "filter-selector",
-      "path": "/api/control/v1/filter-selector"
+      "path": "/api/control/v1/filter-selector",
+      "backends": [
+        "gpio",
+        "i2c"
+      ],
+      "variants": [
+        "pcf8574",
+        "pcf8574a"
+      ],
+      "maximum_gpio_ranges": 10,
+      "maximum_i2c_ranges": 16,
+      "maximum_settings_bytes": 2816,
+      "maximum_put_bytes": 3072,
+      "maximum_get_bytes": 8192
     },
     "amplifier_timing": {
       "schema": "amplifier-timing",
@@ -175,7 +232,7 @@
       "default_reference_use": "measurement_only",
       "automatic_calibration": true,
       "gps": true,
-      "execution_gate": "qualified_profile_or_engineering_build",
+      "execution_gate": "ordinary_allocation_or_engineering_build",
       "maximum_tones": 4,
       "maximum_events": 512,
       "minimum_transition_ns": "10000000",
@@ -188,8 +245,26 @@
       "frequency_disagreement": "inhibit_utc_admission",
       "i2c_hz": 100000,
       "completion_control_timeout_ns": "8000000",
-      "ordinary_profile": {
-        "id": "qrp-labs-rev6-25mhz-clk0-8ma",
+      "trusted_epoch_sources": [
+        "ntp",
+        "browser",
+        "gps"
+      ],
+      "frequency_minimum_nhz": "8000000000000",
+      "frequency_maximum_nhz": "160000000000000000",
+      "transmit_strategies": [
+        "fixed_pll_multisynth",
+        "fixed_integer_multisynth_pll"
+      ],
+      "vhf_pll_family": {
+        "denominator_minimum": 983040,
+        "denominator_maximum": 1048575,
+        "denominator_span_maximum": 4095,
+        "common_p1": true,
+        "maximum_candidate_evaluations": 32768
+      },
+      "measurement_profile": {
+        "id": "qrp-labs-rev6-25mhz-clk0",
         "qualified": true,
         "system_clock_hz": 138000000,
         "i2c_pair": 1,
@@ -198,7 +273,12 @@
         "reference_source": "external_xa",
         "crystal_load_pf": null,
         "transmit_output": 0,
-        "drive_ma": 8,
+        "drive_ma": [
+          2,
+          4,
+          6,
+          8
+        ],
         "loopback_output": 2,
         "loopback_input_gp": 7,
         "allow_none": true,
@@ -234,24 +314,56 @@
           144490500
         ]
       },
-      "trusted_epoch_sources": [
-        "ntp",
-        "browser",
-        "gps"
-      ],
-      "frequency_minimum_nhz": "8000000000000",
-      "frequency_maximum_nhz": "160000000000000000",
-      "transmit_strategies": [
-        "fixed_pll_multisynth",
-        "fixed_integer_multisynth_pll"
-      ],
-      "vhf_pll_family": {
-        "denominator_minimum": 983040,
-        "denominator_maximum": 1048575,
-        "denominator_span_maximum": 4095,
-        "common_p1": true,
-        "maximum_candidate_evaluations": 32768
+      "ordinary_profile": {
+        "system_clock_hz": 138000000,
+        "i2c_pair": 1,
+        "address": 96,
+        "transmit_output": 0,
+        "drive_ma": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "loopback_output": 2,
+        "loopback_input_gp": 7,
+        "allow_none": true,
+        "rf_gate_gp": null,
+        "reference_hz": [
+          25000000,
+          27000000
+        ],
+        "reference_load_pf": {
+          "external_xa": [
+            null
+          ],
+          "crystal": [
+            6,
+            8,
+            10
+          ]
+        }
       }
+    },
+    "gray_line": {
+      "schema": "gray-line",
+      "read": "/api/control/v1/gray-line",
+      "write": "/api/control/v1/gray-line",
+      "method": "PUT",
+      "activation": "next_occurrence",
+      "recurrence_authority": "member",
+      "elevation_units": "millidegrees",
+      "minimum": -90000,
+      "maximum": 90000,
+      "default_lower": -6000,
+      "default_upper": 6000,
+      "lower_inclusive": true,
+      "upper_inclusive": false,
+      "unavailable_policy": "hold_occurrence",
+      "location_sources": [
+        "manual",
+        "gps"
+      ]
     },
     "gps": {
       "schema": "gps",
@@ -313,7 +425,9 @@
       "daylight_policies": [
         "always",
         "day",
-        "night"
+        "night",
+        "day_manual",
+        "night_manual"
       ],
       "source_loss": "retain_rate_grow_uncertainty",
       "gps_holdover_ns": "3600000000000",
@@ -360,8 +474,7 @@
       "activation": "restart",
       "execution": "inhibited_inactive_only"
     },
-    "message_jobs": {
-      "operation": "LOAD_MESSAGE",
+    "message_limits": {
       "max_characters": 32,
       "tail_ns": "1000",
       "max_repeat_count": 512,
@@ -380,10 +493,63 @@
       "max_storage_bytes": 1984,
       "preparation_lead_ns": "2000000000"
     },
+    "test_tone": {
+      "schema": "test-tone",
+      "review": "/api/control/v1/test-tone/review",
+      "start": "/api/control/v1/test-tone/start",
+      "status": "/api/control/v1/test-tone/status",
+      "stop": "/api/control/v1/test-tone/stop",
+      "review_method": "POST",
+      "start_method": "POST",
+      "status_method": "GET",
+      "stop_method": "POST",
+      "carrier_units": "Hz",
+      "carrier_reference": "absolute",
+      "duration_units": "ms",
+      "drive_activation": "restart",
+      "terminal_capacity": 8,
+      "terminal_retention_ns": "3600000000000",
+      "status_selector": "device_boot_and_exactly_one_request_or_job",
+      "start_revision": "current_admission",
+      "stop_revision": "identified_job",
+      "reauthentication": "same_authority_generation",
+      "engines": {
+        "pio-dma-gp2": {
+          "drive_ma": [
+            2,
+            4,
+            8,
+            12
+          ],
+          "minimum_duration_ms": 1,
+          "verification": "sdk_pad"
+        },
+        "si5351": {
+          "drive_ma": [
+            2,
+            4,
+            6,
+            8
+          ],
+          "minimum_duration_ms": 10,
+          "verification": "register_readback"
+        }
+      },
+      "available": false,
+      "active_engine": null,
+      "minimum_duration_ms": 0,
+      "maximum_duration_ms": 120000,
+      "output_disable_timeout_ns": "100000000"
+    },
+    "schedule_stop": {
+      "schema": "schedule-stop",
+      "read": "/api/control/v1/schedules/stop",
+      "path": "/api/control/v1/schedules/stop",
+      "method": "POST"
+    },
     "features": {
       "config": true,
       "schedules": true,
-      "jobs": true,
       "network": true,
       "application": true,
       "station": true,
@@ -410,13 +576,13 @@
         "merge"
       ],
       "max_update_bytes": 2048,
-      "max_config_bytes": 1800
+      "max_config_bytes": 4096
     },
     "management_carriers": {
       "schema": "management",
       "path": "/api/control/v1/management"
     },
-    "active_job_connections": false,
+    "active_execution_connections": false,
     "saved_progress": {
       "schema": "progress",
       "read": "/api/control/v1/progress",
@@ -425,7 +591,6 @@
       "max_bytes": 2048
     },
     "max_network_connections": 2,
-    "max_wtp_connections": 1,
     "max_pending_connections": 1,
     "max_handshakes": 1,
     "max_body_bytes": 32768
@@ -433,60 +598,6 @@
   "config": {
     "contract": "Wsprry-Control/1",
     "config": null
-  },
-  "status": {
-    "contract": "Wsprry-Control/1",
-    "job": {
-      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "state": "empty",
-      "output_active": false,
-      "owner_id": null,
-      "job_id": null,
-      "terminal_records": []
-    },
-    "standalone": {
-      "ok": true,
-      "configured": false,
-      "enabled": false,
-      "allow_unqualified_frequency": false,
-      "allow_non_amateur_frequency": false,
-      "gpio_drive_ma": 12,
-      "boot_gpio_drive_ma": 12,
-      "suspended": false,
-      "expires_utc_s": 0,
-      "owner_id": null,
-      "job_id": null,
-      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "utc_now_ns": "0",
-      "monotonic_now_ns": "0",
-      "sync_age_ns": "18446744073709551615",
-      "station": null,
-      "schedules": [],
-      "schedule_dial_frequency_nhz": null,
-      "frequency_required": true,
-      "engine": "inhibited-no-rf",
-      "storage_healthy": true,
-      "reboot_required": false,
-      "watermark_utc_ns": "0",
-      "clock_state": "unsynchronized",
-      "uncertainty_ns": "18446744073709551615",
-      "state": "empty",
-      "last_error": null,
-      "last_job": "",
-      "wspr_frame": 0,
-      "wspr_frames": 0,
-      "wspr_pair_pending": false,
-      "output_active": false
-    },
-    "network": {
-      "enabled": false,
-      "link_status": 0,
-      "ipv4": "0.0.0.0",
-      "configured_hostname": "",
-      "mdns_state": "unconfigured",
-      "mdns_reason": ""
-    },
-    "transport": null
   },
   "hardware": {
     "contract": "Wsprry-Control/1",
@@ -520,20 +631,6 @@
       "execution_engine": "inhibited-no-rf",
       "storage_healthy": true
     }
-  },
-  "gps": {
-    "contract": "Wsprry-Control/1",
-    "schema": "gps",
-    "target": {
-      "scope": "member",
-      "device_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    },
-    "saved": null,
-    "boot_active": null,
-    "pending_restart": false,
-    "storage_healthy": true,
-    "runtime": null
   },
   "si5351": {
     "contract": "Wsprry-Control/1",
@@ -570,6 +667,7 @@
     "utc_rate_ppb": 0,
     "sync_age_ns": "18446744073709551615",
     "network": {
+      "enabled": false,
       "ntp_observations": {
         "source": "microchrony",
         "packet_accepted": false,
@@ -632,7 +730,6 @@
         ]
       },
       "initialized": false,
-      "enabled": false,
       "link_status": 0,
       "ipv4": "",
       "softap_netif": {
@@ -711,6 +808,20 @@
       "last_sample_uncertainty_ns": null
     }
   },
+  "gps": {
+    "contract": "Wsprry-Control/1",
+    "schema": "gps",
+    "target": {
+      "scope": "member",
+      "device_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "saved": null,
+    "boot_active": null,
+    "pending_restart": false,
+    "storage_healthy": true,
+    "runtime": null
+  },
   "rf-calibration": {
     "contract": "Wsprry-Control/1",
     "schema": "rf-calibration",
@@ -747,5 +858,5 @@
     "device_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "boot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   },
-  "revision": "\"8f6889e3c0100befe6e8108abc73911df12cfe3ae2d444455549c43808554d8c\""
+  "revision": "\"dcf0ea8e00a5558851d26d0ad0c094d6915f611be18689da56cc1f82e14ac6c9\""
 }

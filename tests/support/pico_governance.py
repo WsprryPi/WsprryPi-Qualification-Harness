@@ -1,7 +1,7 @@
 """Connected software gate fixtures; never imported by a live CLI.
 
-Only the device/receiver/management/time boundaries are substituted. All WTP
-requests cross the real framed client and a native production Endpoint/JobService.
+The Pico runs the native scheduler, JobService, and UMP1 endpoint. Device peripherals,
+receiver samples, and elapsed time are simulated.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from tests.unit.test_capture_metadata import capture_document, failure_document
-from tests.unit.test_pico_campaign import configuration, make_snapshot
+from tests.unit.test_pico_campaign import configuration
 from wsprrypi_qualification import pico_live, pico_wire
 from wsprrypi_qualification.capture_metadata import load_capture_metadata
 from wsprrypi_qualification.offline import artifact, write_json_new
@@ -29,18 +29,17 @@ from wsprrypi_qualification.pico_audit import AuditedStream, WireAudit
 from wsprrypi_qualification.pico_campaign import compose_pico_campaign, validate_pico_plan
 from wsprrypi_qualification.pico_live import PicoLiveAdapter
 from wsprrypi_qualification.pico_results import _validate_frame
-from wsprrypi_qualification.pico_wire import WtpClient, encode, loads
+from wsprrypi_qualification.pico_wire import ManagementClient, encode, loads
 from wsprrypi_qualification.real_capabilities import CaptureCapabilityError
 from wsprrypi_qualification.transports import (
     CommandPlan,
     LocalCommandTransport,
     validate_execution_record,
 )
-from wsprrypi_qualification.wtp_control import validate_transaction
 
 EPOCH_NS = 1786449600000000000
 SUBSTITUTIONS = [
-    "USB replaced by bounded stdin/stdout to the production WTP endpoint",
+    "USB replaced by bounded stdin/stdout to the production USB management endpoint",
     "RF engine replaced by inhibited execution recorder",
     "management resources supplied by a fixture with live endpoint job status",
     "receiver and acquisition worker replaced by deterministic virtual capture",
@@ -67,6 +66,9 @@ class Clock:
 
     def monotonic_ns(self):
         return self.ns
+
+    def sleep(self, seconds):
+        self.advance(seconds)
 
     def advance(self, seconds):
         self.ns += round(seconds * 1e9)
@@ -144,11 +146,9 @@ class EndpointStream:
         return response
 
     def write(self, data, deadline):
-        request = loads(data[16:])
+        request = loads(data[8:])
         self.requests.append(request)
         self.command(dict(action="send", hex=data.hex()))
-        if request["op"] == "ARM" and self.cancel_running:
-            self.clock.cancel_at = int(request["body"]["start_utc_ns"]) - EPOCH_NS + 100_000_000
 
     def read(self, maximum, deadline):
         if not self.pending:
@@ -336,15 +336,7 @@ class VirtualPool:
 
 
 class Adapter(PicoLiveAdapter):
-    def snapshot(self, *, initial=False):
-        value = make_snapshot()
-        status = self.wtp.request("STATUS", {})
-        value["status"]["job"] = status
-        value["capabilities"]["wtp"] = self.wtp.request("CAPS", {})
-        selection = value["rf-calibration"]["selection"]
-        if status["state"] == "loaded":
-            selection.update(prepared_source="manual", prepared_generation="0", prepared_ppb=0)
-        return value
+    """Use the production campaign adapter with fixture-backed resources."""
 
 
 def deny(*args, **kwargs):
@@ -403,6 +395,7 @@ def run_case(source, native, wsprd, root, scenario, *, connected=False):
                 root,
                 clock,
                 scenario == "cancel" and not connected,
+                arguments=(mode,),
             )
             identity = stream.command(dict(action="inspect"))
             expected_inputs = [
@@ -419,18 +412,23 @@ def run_case(source, native, wsprd, root, scenario, *, connected=False):
             ):
                 raise ValueError("Native fixture and compiler source identities differ")
             write_json_new(root / "fixture-identity.json", identity)
-            audit = WireAudit(root / "wtp.jsonl")
+            from tests.support.pico_smoke import ManagementStream
+
+            audit = WireAudit(root / "usb-io.jsonl")
             adapter = object.__new__(connection.Adapter if connected else Adapter)
             adapter.plan, adapter.cancel, adapter.audit = plan, cancel, audit
-            adapter._wtp = WtpClient(AuditedStream(stream, audit, "wtp"))
-            adapter.wtp.request(
-                "HELLO", dict(versions=["WTP/1"], client_name="governance", client_version="1")
+            adapter.observed_owner = None
+            adapter.fixture_stream, adapter.fixture_scenario = stream, scenario
+            adapter.management = ManagementClient(
+                AuditedStream(ManagementStream(adapter), audit, "management"),
+                config["pico"]["device_id"],
             )
-            adapter.management = SimpleNamespace(hello=dict(target=dict(boot_id="b" * 32)))
-            adapter.discovery = dict(firmware="governance-fixture")
+            adapter.discovery = adapter.management.connect()
             adapter.usb = SimpleNamespace(
                 begin_operations=lambda _: None, begin_cleanup=lambda: None, close=lambda: None
             )
+            if scenario == "cancel" and not connected:
+                clock.cancel_at = 30_100_000_000
             if connected:
                 connection.configure(adapter, clock, scenario)
             else:
@@ -448,9 +446,7 @@ def run_case(source, native, wsprd, root, scenario, *, connected=False):
             )
             row = plan["modes"][0]
             try:
-                result = adapter.observe(
-                    mode, row["jobs"][0], root / "observation", row["carrier_job"]
-                )
+                result = adapter.observe(mode, row["jobs"][0], root / "observation")
             except Exception as error:
                 caught = dict(
                     kind=type(error).__name__,
@@ -465,6 +461,16 @@ def run_case(source, native, wsprd, root, scenario, *, connected=False):
                 if connected:
                     adapter.pool.shutdown(wait=True, cancel_futures=True)
                     worker_joined = True
+            # After an unsuccessful observation the independent schedule continues.
+            # Advance only the fixture clock to obtain its terminal observation.
+            if scenario in {"receiver", "cancel"}:
+                for _ in range(50):
+                    if (
+                        not stream.command(dict(action="inspect"))["running"]
+                        and clock.ns >= 40_000_000_000
+                    ):
+                        break
+                    Clock.advance(clock, 1)
             status = adapter.inactive()
             executions = stream.command(dict(action="inspect"))["executions"]
             write_json_new(root / "executions.json", executions)
@@ -562,28 +568,15 @@ def validate_case(root):
         if receipt["result"] is not None or receipt["error"]["outcome"] != expected:
             raise ValueError("Incorrect unsuccessful classification")
         requests = json.loads((root / "requests.json").read_bytes())
-        operations = [r["op"] for r in requests]
+        if any(req.get("method", "GET") != "GET" for req in requests):
+            raise ValueError("Passive observer mutated the native scheduler")
         status = loads((root / "final-status.json").read_bytes())
         if status["output_active"] or status["owner_id"] is not None:
-            raise ValueError("Owned work remains active")
-        if scenario == "receiver":
-            if json.loads((root / "executions.json").read_bytes()):
-                raise ValueError("Receiver refusal still executed a job")
-            if "ARM" in operations or "CLAIM" in operations:
-                raise ValueError("Receiver refusal did not prevent ownership/ARM")
-        else:
-            for operation in ("LOAD", "ARM", "ABORT", "RELEASE"):
-                if operations.count(operation) != 1:
-                    raise ValueError("Cancellation did not govern one owned job")
-            transaction = loads((root / "observation/transaction.json").read_bytes())
-            valid = validate_transaction(transaction)
-            if valid["completed"] or not valid["cleanup_verified"]:
-                raise ValueError("Cancellation transaction evidence differs")
+            raise ValueError("Native terminal inactivity was not observed")
+        if scenario == "cancel":
             executions = json.loads((root / "executions.json").read_bytes())
-            if len(executions) != 1 or int(executions[0]["until_ns"]) <= int(
-                executions[0]["start_ns"]
-            ):
-                raise ValueError("Cancellation did not interrupt running work")
+            if not any(int(run["until_ns"]) > int(run["start_ns"]) for run in executions):
+                raise ValueError("Cancellation fixture missed the native occurrence")
             assertion_cleanup = receipt["assertion_cleanup"]
             if (
                 not assertion_cleanup["process_exited"]
@@ -704,7 +697,7 @@ def reject_corruptions(root, cancellation_root):
             else:
                 value = loads(original)
                 if name == "rehashed_contradiction":
-                    value["terminal"]["state"] = "aborted"
+                    value["terminal"]["terminal_records"][0]["state"] = "aborted"
                 else:
                     value["qualification_claim"] = True
                 path.write_text(json.dumps(value), encoding="utf-8")

@@ -26,13 +26,13 @@ from wsprrypi_qualification.pico_live import (
     _private_destination,
 )
 from wsprrypi_qualification.pico_results import _validate_frame, settings_match
+from wsprrypi_qualification.pico_schedule import verify_native_record
 from wsprrypi_qualification.pico_serial import PicoCleanupError, require_supported_platform
 from wsprrypi_qualification.pico_wire import PicoWireError, loads
 from wsprrypi_qualification.progress import ProgressReporter
 from wsprrypi_qualification.progress_viewer import tracking_command
 from wsprrypi_qualification.real_capabilities import CaptureCapabilityPlan, capability_plan_sha256
 from wsprrypi_qualification.transports import sanitized_environment
-from wsprrypi_qualification.wtp_control import WtpPeer, validate_transaction
 
 OPERATION_SECONDS = 120
 CLEANUP_SECONDS = 45
@@ -70,28 +70,6 @@ class DeadlineEvent(threading.Event):
         remaining = max(0.0, self.deadline - self.clock())
         super().wait(remaining if timeout is None else min(timeout, remaining))
         return self.is_set()
-
-
-class OneJobPeer:
-    """Consume each mutating attempt before sending, including ambiguous writes."""
-
-    def __init__(self, peer: WtpPeer):
-        self.peer = peer
-        self.used: set[str] = set()
-        self.owner_id: str | None = None
-
-    def request(self, operation: str, body: dict[str, Any], timeout: float = 8) -> dict[str, Any]:
-        if operation in {"LOAD", "ARM"}:
-            if operation in self.used:
-                raise PicoWireError("One-job attempt already consumed: " + operation)
-            self.used.add(operation)
-        reply = self.peer.request(operation, body, timeout)
-        if operation == "CLAIM":
-            self.owner_id = body["owner_id"]
-        return reply
-
-    def next_message(self, timeout: float) -> dict[str, Any]:
-        return self.peer.next_message(timeout)
 
 
 class SmokeAdapter(PicoLiveAdapter):
@@ -138,8 +116,6 @@ def check_scope(plan: dict[str, Any]) -> None:
     rows = plan["modes"]
     if len(rows) != 1 or rows[0]["mode"] != "qrss" or len(rows[0]["jobs"]) != 1:
         raise PicoWireError("Smoke plan requires exactly one QRSS job")
-    if rows[0]["carrier_job"] is not None:
-        raise PicoWireError("Smoke plan cannot contain a carrier prerequisite")
     duration = int(rows[0]["jobs"][0]["total_duration_ns"]) / 1e9
     if duration > 10:
         raise PicoWireError("Smoke QRSS job must be at most ten seconds")
@@ -172,9 +148,6 @@ def acquire(adapter: PicoLiveAdapter, plan: dict[str, Any], output: Path) -> dic
         write_json_new(output / "plan.json", plan)
         check_admission(plan, initial, purpose="governance")
         adapter.reporter.emit("preflight", "completed", "Management admission passed")
-        adapter.start_wtp()
-        # WTP is opened only after read-only management admission.
-        adapter._wtp = OneJobPeer(adapter.wtp)  # type: ignore[assignment]
         row = plan["modes"][0]
         adapter.reporter.emit("capture", "started", "One QRSS job; no automatic retry")
         result["frame"] = adapter.observe("qrss", row["jobs"][0], output / "observation")
@@ -292,10 +265,6 @@ def validate_retained(output: Path) -> dict[str, Any]:
         or status["state"] not in {"empty", "complete", "aborted", "missed"}
     ):
         raise PicoWireError("Final output/ownership is not released")
-    transaction = loads((output / "observation/transaction.json").read_bytes())
-    validated = validate_transaction(transaction)
-    if not validated["cleanup_verified"] or not validated["completed"]:
-        raise PicoWireError("Transaction did not complete and release")
     frame = loads((output / "frame.json").read_bytes())
     if frame["outcome"] not in {"passed", "failed"} or result["frame"] != frame:
         raise PicoWireError("Measurement must be conclusive and bound to the result")
@@ -309,7 +278,12 @@ def validate_retained(output: Path) -> dict[str, Any]:
         set(),
         purpose="governance",
     )
-    validate_wire_audit(output / "usb-io.jsonl", jobs, initial["target"])
+    validate_wire_audit(
+        output / "usb-io.jsonl",
+        jobs,
+        initial["target"],
+        native_records=[loads((output / "observation/transaction.json").read_bytes())],
+    )
     validate_management_snapshots(output)
     snapshots = (
         [initial]
@@ -334,9 +308,11 @@ def validate_failure(output: Path, result: dict[str, Any]) -> None:
         raise PicoWireError("Cleanup failure lost precedence")
     transaction = output / "observation/transaction.json"
     if transaction.exists():
-        checked = validate_transaction(loads(transaction.read_bytes()))
-        if result["cleanup_verified"] and not checked["cleanup_verified"]:
-            raise PicoWireError("Transmitter cleanup claim contradicts transaction")
+        saved = loads(transaction.read_bytes())
+        before = loads((output / "observation/before.json").read_bytes())
+        plan = loads((output / "plan.json").read_bytes())
+        row = plan["modes"][0]
+        verify_native_record(saved, before["target"], row["jobs"][0], row["specification"])
     if result["settings_unchanged"]:
         initial = loads((output / "initial.json").read_bytes())
         final = loads((output / "final.json").read_bytes())
@@ -393,6 +369,7 @@ def validate_management_snapshots(output: Path) -> None:
         if groups:
             groups[-1].append((resource, response))
     paths = ["initial.json", "observation/before.json", "observation/prepared.json", "final.json"]
+    groups = [group for group in groups if any(resource == "capabilities" for resource, _ in group)]
     if len(groups) != len(paths):
         raise PicoWireError("Management snapshot coverage differs")
     for group, name in zip(groups, paths, strict=True):

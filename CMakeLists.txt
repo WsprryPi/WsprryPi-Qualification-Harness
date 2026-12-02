@@ -29,7 +29,10 @@ if(WSPQ_PICO_SOURCE)
     COMMAND_ERROR_IS_FATAL ANY)
   file(GLOB_RECURSE WSPQ_PICO_ENCODER_FILES CONFIGURE_DEPENDS
     "${WSPQ_PICO_SOURCE}/src/encoding/*.cpp" "${WSPQ_PICO_SOURCE}/src/encoding/*.hpp"
-    "${WSPQ_PICO_SOURCE}/src/wtp/*.cpp" "${WSPQ_PICO_SOURCE}/src/wtp/*.hpp")
+    "${WSPQ_PICO_SOURCE}/src/rf/job_service.hpp" "${WSPQ_PICO_SOURCE}/src/rf/applied_correction.hpp"
+    "${WSPQ_PICO_SOURCE}/src/runtime/json.cpp" "${WSPQ_PICO_SOURCE}/src/runtime/json.hpp"
+    "${WSPQ_PICO_SOURCE}/src/runtime/input_view.hpp" "${WSPQ_PICO_SOURCE}/src/runtime/input_buffer.hpp"
+    "${WSPQ_PICO_SOURCE}/src/runtime/memory_budget.hpp" "${WSPQ_PICO_SOURCE}/src/runtime/sha256.hpp")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${WSPQ_PICO_ENCODER_FILES})
   set(WSPQ_PICO_ENCODER_JSON "[")
   set(WSPQ_PICO_ENCODER_SEPARATOR "")
@@ -46,7 +49,7 @@ if(WSPQ_PICO_SOURCE)
   add_executable(wspq-pico-compile native/src/pico_compile.cpp
     "${WSPQ_PICO_SOURCE}/src/encoding/wspr.cpp"
     "${WSPQ_PICO_SOURCE}/src/encoding/wspr_plan.cpp"
-    "${WSPQ_PICO_SOURCE}/src/wtp/json.cpp")
+    "${WSPQ_PICO_SOURCE}/src/runtime/json.cpp")
   target_include_directories(wspq-pico-compile PRIVATE "${WSPQ_PICO_SOURCE}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/pico-identity")
   target_compile_features(wspq-pico-compile PRIVATE cxx_std_20)
@@ -55,15 +58,28 @@ if(WSPQ_PICO_SOURCE)
   target_compile_definitions(wspq-pico-compile PRIVATE WSPQ_PICO_REVISION="${WSPQ_PICO_REVISION}")
   wspq_enable_warnings(wspq-pico-compile)
   if(WSPQ_BUILD_TESTS)
-    add_executable(wspq-pico-governance native/tests/pico_governance.cpp
-      "${WSPQ_PICO_SOURCE}/src/wtp/json.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/codec.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/endpoint.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/frame_parser.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/job_service.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/sha256.cpp"
-      "${WSPQ_PICO_SOURCE}/src/wtp/inhibited_rf_engine.cpp")
+    # Build the host-only production core in its own top-level CMake project.
+    include(ExternalProject)
+    set(pico_archives "${CMAKE_CURRENT_BINARY_DIR}/pico-libraries/$<CONFIG>")
+    set(pico_core "${pico_archives}/${CMAKE_STATIC_LIBRARY_PREFIX}wsprrypico_core${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(pico_clock "${pico_archives}/${CMAKE_STATIC_LIBRARY_PREFIX}microchrony${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    ExternalProject_Add(wspq-pico-core
+      SOURCE_DIR "${WSPQ_PICO_SOURCE}"
+      BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/pico-host"
+      DOWNLOAD_COMMAND "" UPDATE_COMMAND "" INSTALL_COMMAND ""
+      CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>" "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+        "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+        "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=${pico_archives}"
+        "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE=${pico_archives}"
+        "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG=${pico_archives}"
+        -DWSPRRY_PICO_BUILD_FIRMWARE=OFF -DWSPRRY_PICO_BUILD_TESTS=OFF
+      BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config "$<CONFIG>" --target wsprrypico_core
+      BUILD_ALWAYS YES BUILD_BYPRODUCTS "${pico_core}" "${pico_clock}")
+    add_executable(wspq-pico-governance native/tests/pico_governance.cpp)
+    add_dependencies(wspq-pico-governance wspq-pico-core)
+    target_link_libraries(wspq-pico-governance PRIVATE "${pico_core}" "${pico_clock}")
     target_include_directories(wspq-pico-governance PRIVATE "${WSPQ_PICO_SOURCE}/src"
+      "${WSPQ_PICO_SOURCE}/tests" "${WSPQ_PICO_SOURCE}/src/microchrony"
       "${CMAKE_CURRENT_BINARY_DIR}/pico-identity")
     target_compile_definitions(wspq-pico-governance PRIVATE
       WSPQ_PICO_REVISION="${WSPQ_PICO_REVISION}")

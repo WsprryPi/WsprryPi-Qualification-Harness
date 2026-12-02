@@ -24,22 +24,6 @@ def test_deadline_is_absolute_and_cannot_be_cleared():
     assert token.is_set() and token.wait(0)
 
 
-@pytest.mark.parametrize("operation", ["LOAD", "ARM"])
-def test_ambiguous_write_consumes_the_only_attempt(operation):
-    calls = []
-
-    def request(*args):
-        calls.append(args)
-        raise TimeoutError("write may have reached firmware")
-
-    peer = smoke.OneJobPeer(SimpleNamespace(request=request))
-    with pytest.raises(TimeoutError):
-        peer.request(operation, {})
-    with pytest.raises(PicoWireError, match="already consumed"):
-        peer.request(operation, {})
-    assert len(calls) == 1
-
-
 def test_repeated_cleanup_does_not_renew_deadline():
     adapter = object.__new__(smoke.SmokeAdapter)
     assigned = []
@@ -122,10 +106,8 @@ def test_connected_one_job_runner(tmp_path, scenario, expected):
     assert result["outcome"] == expected, result["errors"]
     assert result["qualification_claim"] is False
     requests = json.loads((root / "requests.json").read_bytes())
-    for operation in ("LOAD", "ARM"):
-        assert sum(row["op"] == operation for row in requests) == (
-            0 if scenario in {"receiver", "busy"} else 1
-        )
+    assert requests
+    assert all(req.get("method", "GET") == "GET" for req in requests)
     smoke.worker(root, "validate", 30)
     record = root / "smoke-result.json"
     original_record = record.read_bytes()
@@ -230,13 +212,11 @@ def test_cleanup_rebinds_real_usb_stream_tokens_without_extending_deadline():
     adapter.audit = SimpleNamespace(cleaning_up=False)
     adapter.usb = object.__new__(pico_serial.PicoUsb)
     adapter.usb.management = SimpleNamespace(cancellation=None)
-    adapter.usb.wtp = SimpleNamespace(cancellation=None)
     adapter.begin_cleanup()
     token = adapter.cleanup_cancel
     token.set()
     adapter.begin_cleanup()
     assert adapter.usb.management.cancellation is token
-    assert adapter.usb.wtp.cancellation is token
     assert token.is_set()
 
 

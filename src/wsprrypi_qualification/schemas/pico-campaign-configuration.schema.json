@@ -32,7 +32,6 @@
         "device_id",
         "engine",
         "management_port",
-        "wtp_port",
         "gps_enabled",
         "utc_source",
         "automatic_correction",
@@ -57,10 +56,6 @@
           ]
         },
         "management_port": {
-          "type": "string",
-          "minLength": 1
-        },
-        "wtp_port": {
           "type": "string",
           "minLength": 1
         },

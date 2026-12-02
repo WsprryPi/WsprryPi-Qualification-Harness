@@ -17,7 +17,6 @@ from wsprrypi_qualification.real_capabilities import (
     capability_plan_sha256,
     validate_capability_semantics,
 )
-from wsprrypi_qualification.wtp_control import validate_transaction
 
 
 class Clock(base.Clock):
@@ -29,6 +28,7 @@ class Clock(base.Clock):
         self.worker_done = threading.Event()
         self.waits = []
         self.scenario = None
+        self.running_observed = False
 
     def wait_for(self, predicate, label):
         started = time.monotonic()
@@ -53,7 +53,12 @@ class Clock(base.Clock):
         source, plan, start, sequence, _sent = self.active
         self.wait_for(lambda: (source / f"ack-{sequence}").exists(), "native writer acknowledgment")
         execution = self.stream.command(dict(action="inspect"))
-        if self.scenario == "cancel" and execution["running"] and execution["executions"]:
+        if (
+            self.scenario == "cancel"
+            and self.running_observed
+            and execution["running"]
+            and execution["executions"]
+        ):
             run = execution["executions"][-1]
             if int(run["until_ns"]) > int(run["start_ns"]):
                 write_json_new(source / "injection.json", execution)
@@ -95,25 +100,20 @@ class Clock(base.Clock):
 
 
 class EndpointStream(base.EndpointStream):
-    def write(self, data, deadline):
-        request = base.loads(data[16:])
-        if request["op"] == "ARM":
-            source, plan, _, _, _ = self.clock.active
-            incomplete = Path(str(plan.output_path) + ".incomplete")
-            write_json_new(
-                source / "arm-barrier.json",
-                dict(
-                    retained_prefix_bytes=incomplete.stat().st_size,
-                    required_prefix_bytes=2 * plan.sample_rate_hz * 8,
-                    worker_done=self.clock.worker_done.is_set(),
-                ),
-            )
-        super().write(data, deadline)
-        if request["op"] == "RELEASE":
-            self.clock.finish_capture()
+    """Production USB management fixture with a shared virtual capture clock."""
 
 
 class Adapter(base.Adapter):
+    def _capture_plan(self, directory, name, duration):
+        if name == "rf-on":
+            self.fixture_clock.expected_on = True
+        return super()._capture_plan(directory, name, duration)
+
+    def inactive(self):
+        status = super().inactive()
+        self.fixture_clock.finish_capture()
+        return status
+
     def _execute_capture(self, plan, source):
         started = time.monotonic()
         watchdog = threading.Timer(8, self.cancel.set)
@@ -149,7 +149,6 @@ class Adapter(base.Adapter):
             result = self._execute_capture(plan, source)
             write_json_new(source / "capability.json", result)
             base.Clock.advance(clock, plan.sample_count / plan.sample_rate_hz)
-            clock.expected_on = True
             return result
         clock.active = source, plan, start, 0, 0
         if clock.scenario == "receiver":
@@ -231,7 +230,9 @@ def validate_case(root):
     status = base.loads((root / "final-status.json").read_bytes())
     if status["output_active"] or status["owner_id"] is not None:
         raise ValueError("Transmitter remains active or owned")
-    operations = [r["op"] for r in json.loads((root / "requests.json").read_bytes())]
+    requests = json.loads((root / "requests.json").read_bytes())
+    if any(req.get("method", "GET") != "GET" for req in requests):
+        raise ValueError("Observation mutated a native schedule")
     scenario = receipt["scenario"]
     if receipt["observation_outcome"] != {
         "keyed": "passed",
@@ -260,12 +261,10 @@ def validate_case(root):
         base._validate_frame(
             directory, receipt["result"], plan, plan["modes"][0]["jobs"][0], set(), set()
         )
-        if (
-            operations.count("ARM") != 1
-            or operations.count("RELEASE") != 1
-            or "ABORT" in operations
-        ):
-            raise ValueError("Success did not govern exactly one job")
+        executions = json.loads((root / "executions.json").read_bytes())
+        receipt_job = base.loads((directory / "transaction.json").read_bytes())["job_id"]
+        if len(executions) != 1 or executions[0]["job_id"] != receipt_job:
+            raise ValueError("Capture differs from the scheduled execution")
     elif scenario in {"receiver", "cancel"}:
         if receipt["result"] is not None or receipt["error"]["outcome"] != "blocked":
             raise ValueError("Receiver loss must remain an unsuccessful fixture observation")
@@ -280,15 +279,8 @@ def validate_case(root):
             if Path(str(on_output) + suffix).exists():
                 raise ValueError("Rejected IQ survives")
         if scenario == "receiver":
-            if json.loads((root / "executions.json").read_bytes()):
-                raise ValueError("Preamble refusal still executed a job")
-            if (
-                "ARM" in operations
-                or "CLAIM" in operations
-                or receipt["receiver_cleanup_failed"]
-                or receipt["close_error"]
-            ):
-                raise ValueError("Preamble failure did not block ownership with native cleanup")
+            if receipt["receiver_cleanup_failed"] or receipt["close_error"]:
+                raise ValueError("Receiver refusal did not retain verified cleanup")
             native_path = Path(str(on_metadata) + ".failure.json")
             if diagnostic["native_failure_metadata"] != artifact(native_path):
                 raise ValueError("Native failure receipt identity differs")
@@ -316,28 +308,15 @@ def validate_case(root):
                 or int(executions[0]["until_ns"]) <= int(executions[0]["start_ns"])
             ):
                 raise ValueError("Capture was not lost during running work")
-            for op in ("LOAD", "ARM", "ABORT", "RELEASE"):
-                if operations.count(op) != 1:
-                    raise ValueError("Interrupted job not aborted and released exactly once")
-            valid = validate_transaction(base.loads((directory / "transaction.json").read_bytes()))
-            transaction = base.loads((directory / "transaction.json").read_bytes())
-            if (
-                transaction["job"]["job_id"] != executions[0]["job_id"]
-                or transaction["cleanup_status"]["state"] != "running"
-            ):
-                raise ValueError("Failure injection was not bound to the running transaction")
-            if valid["completed"] or not valid["cleanup_verified"]:
-                raise ValueError("Transmitter cleanup or failure classification differs")
+            ended = json.loads((root / "executions.json").read_bytes())
+            if not any(run["job_id"] == executions[0]["job_id"] for run in ended):
+                raise ValueError("Failure injection refers to a different native job")
     else:
         raise ValueError("Unknown connected scenario")
     if scenario != "receiver":
-        barrier = base.loads((source / "arm-barrier.json").read_bytes())
-        if (
-            barrier["worker_done"]
-            or barrier["required_prefix_bytes"] != 2 * on_plan["sample_rate_hz"] * 8
-            or barrier["retained_prefix_bytes"] < barrier["required_prefix_bytes"]
-        ):
-            raise ValueError("ARM preceded child-produced readiness")
+        ready = base.loads((directory / "readiness.json").read_bytes())
+        if ready["prefix"]["size_bytes"] != 2 * on_plan["sample_rate_hz"] * 8:
+            raise ValueError("Acquisition lacks its observed quiet preamble")
     return receipt
 
 
