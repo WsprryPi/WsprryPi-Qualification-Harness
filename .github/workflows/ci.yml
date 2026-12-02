@@ -11,7 +11,7 @@ on:
       pico_ref:
         description: Exact candidate Pico commit (40 lowercase hex characters)
         type: string
-        default: 4048a9ddda4a16de70f4e8ade6f12a821ee89960
+        default: 19f751f91871f6f3de479f7e5a29a1490dbbfabe
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ defaults:
     working-directory: harness
 
 env:
-  WSPQ_PICO_REQUESTED_REF: ${{ inputs.pico_ref || '4048a9ddda4a16de70f4e8ade6f12a821ee89960' }}
+  WSPQ_PICO_REQUESTED_REF: ${{ inputs.pico_ref || '19f751f91871f6f3de479f7e5a29a1490dbbfabe' }}
 
 jobs:
   quality:
