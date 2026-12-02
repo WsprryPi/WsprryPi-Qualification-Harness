@@ -77,7 +77,12 @@ jobs:
             python-version: "3.11"
             pico_test_filter: "not production_usb"
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
     steps:
+      - name: Preserve exact bytes for Pico asset verification on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
         with:
           path: harness
