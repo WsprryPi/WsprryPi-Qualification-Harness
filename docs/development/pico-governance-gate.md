@@ -1,6 +1,6 @@
 # Pico software governance gate
 
-The original Step 1 development gate exercises one short QRSS job and one WSPR job with its carrier prerequisite through `PicoLiveAdapter.observe`, the real framed WTP client, the selected Pico source's production Endpoint and JobService, production measurement writers, cleanup, and retained observation validation. It does not execute a three-observation campaign or change live qualification policy.
+The original Step 1 development gate exercises one short QRSS job and one WSPR job with its carrier prerequisite through `PicoLiveAdapter.observe`, the USB management client and the Pico execution service, production measurement writers, cleanup, and retained observation validation. It does not execute a three-observation campaign or change live qualification policy.
 
 The intended question is whether the harness can govern a bounded test and report its outcome. Firmware transmission correctness, physical USB, real SDR acquisition, RF timing, calibration, spectra, and the configuration matrix remain outside this gate.
 

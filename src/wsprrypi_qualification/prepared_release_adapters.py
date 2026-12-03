@@ -168,8 +168,8 @@ class CanonicalReleaseAdapter:
             {"offline", "lifecycle"}
             if name == "rp1"
             else {
-                "wtp-network-loopback",
-                "wtp-usb-management-pair",
+                "pico-network-management-pair",
+                "pico-usb-management-pair",
                 "non-hardware-validation",
                 "strict-i2c-profile",
                 "ubuntu-gcc13-release",
@@ -194,7 +194,7 @@ class CanonicalReleaseAdapter:
                 ],
                 root,
             )
-            for job in ("wtp-network-loopback", "wtp-usb-management-pair"):
+            for job in ("pico-network-management-pair", "pico-usb-management-pair"):
                 selected = re.findall(
                     r"(?m)^"
                     + re.escape(job)

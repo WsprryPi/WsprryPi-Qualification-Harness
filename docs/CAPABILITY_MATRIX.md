@@ -25,10 +25,6 @@ Generated IQ, WAV, logs, manifests, and result directories are operational
 outputs. Keep selected target records with the target project or another
 approved evidence store; do not commit them to this harness.
 
-Experimental device-neutral WTP transaction control and offline validation are
-documented in [WTP control](development/wtp-control.md). The portable adapter API
-is `wtp_control.run_transaction`; the CLI is `validate-wtp-transaction`.
-
 ## Product lifecycle boundary
 
 | Capability | Production entry points | Schemas and verification |
@@ -43,9 +39,9 @@ See [the guide](development/lifecycle-release.md) for supported profiles and the
 
 | Production entry points | Contracts | Verification |
 | --- | --- | --- |
-| `pico_cli.py`, `pico_campaign.py`, `pico_wire.py`, `pico_serial.py`, `pico_live.py`, `pico_audit.py`, `pico_results.py`, `native/src/pico_compile.cpp` | Pico configuration, plan, result, compiler, byte audit, exact upstream control/WTP, and diagnostic schemas; distinct Pico CW source | `test_pico_campaign.py`, `test_pico_wire.py`, `test_pico_governance.py`, and `scripts/pico_governance_gate.py`: connected nonqualifying governance gate (including a real capture worker/process/native writer and two receiver-loss boundaries), four rows and correction subcases, production encoders/endpoints/ACKs, lost writes, independent references, ownership refusal, audit faults, and no-effect rehearsal |
+| `pico_cli.py`, `pico_campaign.py`, `pico_wire.py`, `pico_serial.py`, `pico_live.py`, `pico_audit.py`, `pico_results.py`, `native/src/pico_compile.cpp` | Pico configuration, plan, result, compiler, byte audit, exact upstream control, and diagnostic schemas; distinct Pico CW source | `test_pico_campaign.py`, `test_pico_wire.py`, `test_pico_governance.py`, and `scripts/pico_governance_gate.py`: connected nonqualifying governance gate (including a real capture worker/process/native writer and two receiver-loss boundaries), four rows and correction subcases, production encoders/endpoints/ACKs, lost writes, independent references, ownership refusal, audit faults, and no-effect rehearsal |
 
-The separate `pico_smoke.py` runner uses `pico-smoke-result.schema.json`, `tests/unit/test_pico_smoke.py`, and `tests/support/pico_smoke.py` for one nonqualifying QRSS observation, aggregate deadlines, deferred analysis, production UMP/WTP client fixtures, connected capture failures, and fresh retained validation. Its `pico_context.py` policy and `test_pico_context.py` distinguish governance requirements from calibration qualification, replay private captured management bytes offline, and check lifecycle identity, capability continuity, and strict consumed fields. See the [one-job guide](development/pico-governance-gate.md#one-job-runner-and-the-physical-gate).
+The separate `pico_smoke.py` runner uses `pico-smoke-result.schema.json`, `tests/unit/test_pico_smoke.py`, and `tests/support/pico_smoke.py` for one nonqualifying QRSS observation, aggregate deadlines, deferred analysis, production USB management client fixtures, connected capture failures, and fresh retained validation. Its `pico_context.py` policy and `test_pico_context.py` distinguish governance requirements from calibration qualification, replay private captured management bytes offline, and check lifecycle identity, capability continuity, and strict consumed fields. See the [one-job guide](development/pico-governance-gate.md#one-job-runner-and-the-physical-gate).
 
 GPS clock admission uses `pico_clock.py` and
 `pico-clock-admission.schema.json`. `test_pico_clock.py` checks usable holdover,

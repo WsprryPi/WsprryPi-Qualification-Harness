@@ -189,7 +189,7 @@ def acquire(adapter: PicoLiveAdapter, plan: dict[str, Any], output: Path) -> dic
 
 
 def analyze_retained(output: Path) -> dict[str, Any]:
-    """Offline worker: no adapter constructor, USB, receiver, or WTP access."""
+    """Offline worker: no adapter constructor, USB or receiver access."""
     plan = loads((output / "plan.json").read_bytes())
     check_scope(plan)
     value = loads((output / "observation/analysis-input.json").read_bytes())

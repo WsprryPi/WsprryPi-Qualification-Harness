@@ -100,7 +100,6 @@ Inspect current source and identify the shortest route through the existing prod
 Confirm:
 
 - The actual coordinator/observation entrypoint to exercise.
-- The production WTP client and endpoint/JobService source pair.
 - Available source, compiler, decoder, and capture-fixture prerequisites.
 - The physical boundaries that will be substituted.
 - How simulated time reaches scheduling and timeout decisions.
@@ -122,7 +121,6 @@ Run one short keyed transaction through the real production observation/coordina
 Keep real:
 
 - Job composition and production encoding.
-- WTP client, framing, and transaction control.
 - Production endpoint and JobService.
 - Measurement processing and evidence writers.
 - Cleanup handling.
@@ -132,7 +130,7 @@ Substitute only the necessary physical transport/device/receiver boundaries and 
 
 Use a recording or inhibited RF fixture whose signal output follows accepted job execution. A missing ARM or cancelled job must not still receive an ideal passing signal merely because the plan requested one.
 
-Do not fabricate passing analysis, replace the coordinator, stub the validator, or substitute a cooperative fake WTP peer for the required production endpoint.
+Do not fabricate passing analysis, replace the coordinator, stub the validator, or substitute a cooperative fake peer for the required production endpoint.
 
 Exit criterion:
 

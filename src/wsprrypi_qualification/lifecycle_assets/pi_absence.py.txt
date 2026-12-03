@@ -13,10 +13,10 @@ P = pathlib.Path
 def verify_retained(records):
     files={'/usr/local/etc/wsprrypi.ini.pre_migration.bak',
            '/etc/apache2/sites-available/wsprrypi.conf.wsprrypi.bak',
-           '/usr/local/etc/wsprrypi.ini.wtp-devices.json',
-           '/usr/local/etc/wsprrypi.ini.wtp-assignments.json',
+           '/usr/local/etc/wsprrypi.ini.devices.json',
+           '/usr/local/etc/wsprrypi.ini.assignments.json',
            '/usr/local/etc/wsprrypi.ini.usb-logs.json'}
-    directories={'/root/.wsprrypi-wtp','/var/lib/wsprrypi'}
+    directories={'/root/.wsprrypi-output','/var/lib/wsprrypi'}
     for name, policy in records.items():
         ensure((name in files and policy.get('kind')=='file') or
                (name in directories and policy.get('kind')=='empty_directory'), 'Unsupported retained path')

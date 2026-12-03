@@ -1,7 +1,7 @@
 """Portable Pico five-mode composition and read-only admission decisions.
 
 An engine/GPS/correction configuration is one separately identified campaign.
-Three observations mean three complete WTP/capture transactions per mode;
+Three observations mean three native transmissions with independent captures per mode;
 paired WSPR messages stay inside an observation rather than inflating its count.
 """
 

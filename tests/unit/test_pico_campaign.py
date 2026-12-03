@@ -288,7 +288,7 @@ def test_all_four_rows_and_correction_subcases_admit(engine, gps, automatic):
         lambda v: v["pico"].update(engine="gpio"),
         lambda v: v["pico"].update(gps_enabled=False, automatic_correction=True),
         lambda v: v["pico"].update(device_id="f" * 32),
-        lambda v: v["pico"].update(wtp_port=v["pico"]["management_port"]),
+        lambda v: v["pico"].update(unknown_port=v["pico"]["management_port"]),
         lambda v: v["pico"].update(utc_source="gps"),
         lambda v: v["pico"].update(automatic_correction=1),
         lambda v: v.update(extra=True),
@@ -628,9 +628,6 @@ def test_wrapped_cancellation_and_cleanup_precedence(
 
         def snapshot(self, **_kwargs):
             return make_snapshot("pio-dma-gp2", False, False)
-
-        def start_wtp(self):
-            pass
 
         def observe(self, *_args, **_kwargs):
             self.jobs_attempted = True

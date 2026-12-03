@@ -529,7 +529,7 @@ def test_retained_operator_paths_require_exact_bytes_and_empty_directory(tmp_pat
     path.write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="bytes changed"):
         scope["verify_retained"](record)
-    name = "/root/.wsprrypi-wtp"
+    name = "/root/.wsprrypi-output"
     directory = scope["P"](name)
     directory.mkdir(parents=True)
     info = directory.stat()

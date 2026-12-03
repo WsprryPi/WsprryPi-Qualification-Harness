@@ -167,16 +167,16 @@
         "/etc/apache2/sites-available/wsprrypi.conf.wsprrypi.bak": {
           "$ref": "#/$defs/retainedFile"
         },
-        "/usr/local/etc/wsprrypi.ini.wtp-devices.json": {
+        "/usr/local/etc/wsprrypi.ini.devices.json": {
           "$ref": "#/$defs/retainedFile"
         },
-        "/usr/local/etc/wsprrypi.ini.wtp-assignments.json": {
+        "/usr/local/etc/wsprrypi.ini.assignments.json": {
           "$ref": "#/$defs/retainedFile"
         },
         "/usr/local/etc/wsprrypi.ini.usb-logs.json": {
           "$ref": "#/$defs/retainedFile"
         },
-        "/root/.wsprrypi-wtp": {
+        "/root/.wsprrypi-output": {
           "$ref": "#/$defs/retainedEmptyDirectory"
         },
         "/var/lib/wsprrypi": {

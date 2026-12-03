@@ -1,9 +1,4 @@
-"""Strict production WTPF and UMP1 clients, independent of serial/OS adapters.
-
-The packaged contracts are byte-for-byte copies of the selected Pico source.
-No request is replayed after an uncertain response. A management ACK completes
-delivery, independently of transmitter ownership acquired through WTP.
-"""
+"""USB management framing, delivery acknowledgements, and schema validation."""
 
 from __future__ import annotations
 
@@ -11,8 +6,6 @@ import json
 import math
 import struct
 import time
-import uuid
-from collections import deque
 from collections.abc import Callable, Iterator
 from functools import lru_cache
 from importlib.resources import files
@@ -106,8 +99,6 @@ def _validator(contract: str, definition: str | None) -> Any:
     )
     registry = Registry()
     dependencies = ["control", "observation", "network-diagnostics", "rf-calibration"]
-    if contract in {"wtp", "clock-admission"}:
-        dependencies.append("wtp")
     for name in dependencies:
         filename = f"pico-{name}.schema.json"
         resource_schema = loads(
@@ -145,22 +136,6 @@ def validate_diagnostic(
         validate_diagnostic_context(value, purpose, stage)
 
 
-def crc32c(data: bytes) -> int:
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
-    return crc ^ 0xFFFFFFFF
-
-
-def wtp_frame(value: dict[str, Any]) -> bytes:
-    payload = encode(value)
-    if not 0 < len(payload) <= 65536:
-        raise PicoWireError("WTP payload exceeds wire limit")
-    return b"WTPF\x01\x01\x00\x00" + struct.pack(">II", len(payload), crc32c(payload)) + payload
-
-
 def read_exact(stream: ByteStream, count: int, deadline: float) -> bytes:
     result = bytearray()
     while len(result) < count:
@@ -175,94 +150,7 @@ def read_exact(stream: ByteStream, count: int, deadline: float) -> bytes:
     return bytes(result)
 
 
-WTP_REQUEST_TIMEOUT_S = 8
 MANAGEMENT_REQUEST_TIMEOUT_S = 10
-
-
-class WtpClient:
-    """One explicit WTP connection; responses and events share a bounded stream."""
-
-    def __init__(self, stream: ByteStream) -> None:
-        self.stream = stream
-        self.session = uuid.uuid4().hex
-        self.pending: deque[dict[str, Any]] = deque()
-        self.sequence = 0
-        self._received = bytearray()
-        self.owner_id: str | None = None
-
-    def _fill(self, count: int, deadline: float) -> None:
-        # A polling deadline can split either header or payload. Keep consumed
-        # bytes for the next poll; the caller's absolute deadline never changes.
-        while len(self._received) < count:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Pico response deadline")
-            remaining = count - len(self._received)
-            part = self.stream.read(remaining, deadline)
-            if not part:
-                raise ConnectionError("Pico transport disconnected")
-            if len(part) > remaining:
-                raise PicoWireError("Transport exceeded requested read")
-            self._received.extend(part)
-
-    def _receive(self, deadline: float) -> dict[str, Any]:
-        self._fill(16, deadline)
-        header = self._received[:16]
-        if header[:8] != b"WTPF\x01\x01\x00\x00":
-            raise PicoWireError("Unsupported WTP framing")
-        size, checksum = struct.unpack(">II", header[8:])
-        if not 0 < size <= 65536:
-            raise PicoWireError("Invalid WTP length")
-        self._fill(16 + size, deadline)
-        data = bytes(self._received[16 : 16 + size])
-        if crc32c(data) != checksum:
-            raise PicoWireError("WTP CRC mismatch")
-        value = loads(data)
-        validate_contract(value, "wtp")
-        if value["session_id"] != self.session or value["type"] not in {"response", "event"}:
-            raise PicoWireError("WTP session/type mismatch")
-        del self._received[: 16 + size]
-        return value
-
-    def request(
-        self, operation: str, body: dict[str, Any], timeout: float = WTP_REQUEST_TIMEOUT_S
-    ) -> dict[str, Any]:
-        self.sequence += 1
-        request_id = f"{self.sequence:032x}"
-        request = dict(
-            type="request",
-            protocol="WTP/1",
-            session_id=self.session,
-            request_id=request_id,
-            op=operation,
-            body=body,
-        )
-        validate_contract(request, "wtp", "request")
-        deadline = time.monotonic() + timeout
-        self.stream.write(wtp_frame(request), deadline)
-        while True:
-            message = self._receive(deadline)
-            if message["type"] == "event":
-                if len(self.pending) >= 256:
-                    raise PicoWireError("Unbounded WTP event backlog")
-                self.pending.append(message)
-                continue
-            if message["request_id"] != request_id or message["op"] != operation:
-                raise PicoWireError("WTP request/operation mismatch; outcome uncertain")
-            if not message["ok"]:
-                raise PicoWireError("Pico WTP refusal: " + message["error"]["code"])
-            if operation == "CLAIM":
-                self.owner_id = body["owner_id"]
-            elif operation == "RELEASE":
-                self.owner_id = None
-            return dict(message["body"])
-
-    def next_message(self, timeout: float) -> dict[str, Any]:
-        if self.pending:
-            return self.pending.popleft()
-        message = self._receive(time.monotonic() + timeout)
-        if message["type"] != "event":
-            raise PicoWireError("Unsolicited WTP response")
-        return message
 
 
 class ManagementClient:

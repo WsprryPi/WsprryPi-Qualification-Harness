@@ -188,7 +188,7 @@ def _snapshot(
 
 
 def _non_wspr_start_ns(now_ns: int, gps_enabled: bool) -> int:
-    # WTP's exclusive deadline is the end of the requested UTC second,
+    # The exclusive deadline is the end of the requested UTC second,
     # rather than one rolling second after an arbitrary fractional instant.
     lead_ns = 7_000_000_000 if gps_enabled else 5_000_000_000
     return ((now_ns + lead_ns + 999_999_999) // 1_000_000_000) * 1_000_000_000

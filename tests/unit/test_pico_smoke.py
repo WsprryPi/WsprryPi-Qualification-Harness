@@ -195,7 +195,7 @@ def test_management_requests_share_operation_deadline(monkeypatch):
             serial._remaining(deadline)
             return super().read(maximum, deadline)
 
-    stream = Stream(SimpleNamespace(_wtp=None, fixture_scenario="keyed"))
+    stream = Stream(SimpleNamespace(fixture_scenario="keyed"))
     client = pico_wire.ManagementClient(stream, stream.snapshot["target"]["device_id"])
     client.connect()
     completed = 0
