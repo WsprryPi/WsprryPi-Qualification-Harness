@@ -146,9 +146,7 @@ def test_fragmented_replay_matches_full_replay(chunk_size):
             for row in rows
             if row["carrier"] == "management" and row["phase"] == phase
         )
-        assert [f for d, f, _, _ in a.frames if d == direction] == g._frames(
-            wire, "management", direction
-        )
+        assert [f for d, f, _, _ in a.frames if d == direction] == g._frames(wire, direction)
 
 
 @pytest.mark.parametrize(
