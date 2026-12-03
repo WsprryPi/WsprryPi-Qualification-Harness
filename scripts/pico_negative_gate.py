@@ -403,7 +403,7 @@ class Audit:
                     raise ValueError("Invalid USB management frame")
                 if len(b) < 8 + n:
                     break
-                frame = _frames(b[: 8 + n], "management", direction)[0]
+                frame = _frames(b[: 8 + n], direction)[0]
                 self.buffers[direction] = b[8 + n :]
                 self.frames.append((direction, frame, self.last_ns, self.sequence))
                 self.accept(direction, frame, self.last_ns, self.sequence)

@@ -196,8 +196,8 @@ def test_captured_management_bytes_replay_through_real_client_and_ack():
         for row in records
         if row["carrier"] == "management" and row["phase"] == "write_requested"
     )
-    responses = _frames(incoming, "management", "in")
-    requests = _frames(outgoing, "management", "out")
+    responses = _frames(incoming, "in")
+    requests = _frames(outgoing, "out")
     stream = MemoryStream(incoming, fragment=113)
     client = ManagementClient(stream, responses[0]["target"]["device_id"], purpose="governance")
     client.connect()

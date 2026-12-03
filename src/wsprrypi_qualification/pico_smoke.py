@@ -358,7 +358,7 @@ def validate_management_snapshots(output: Path) -> None:
             for row in records
             if row["carrier"] == "management" and row["phase"] == phase
         )
-        streams[direction] = _frames(data, "management", direction)
+        streams[direction] = _frames(data, direction)
     groups: list[list[tuple[str, dict[str, Any]]]] = []
     for request, response in zip(streams["out"], streams["in"], strict=True):
         if request["operation"] != "request":

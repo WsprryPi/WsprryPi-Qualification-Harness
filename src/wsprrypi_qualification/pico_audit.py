@@ -362,8 +362,6 @@ def validate_wire_audit(
     snapshot_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None = None,
 ) -> None:
     try:
-        _validate_wire_audit(
-            path, job_ids, target, time_evidence, native_records, snapshot_pairs
-        )
+        _validate_wire_audit(path, job_ids, target, time_evidence, native_records, snapshot_pairs)
     except (KeyError, TypeError, IndexError, OverflowError, struct.error, UnicodeError) as error:
         raise PicoWireError("Malformed Pico USB evidence") from error
