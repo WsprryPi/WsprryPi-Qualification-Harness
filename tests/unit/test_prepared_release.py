@@ -267,6 +267,17 @@ def test_changed_missing_or_substituted_inputs_refuse_before_publication(
     assert sealed["components"]["pico"]["source"] != ""
 
 
+def test_rp1_origin_rewrite_cannot_hide_a_foreign_source(tmp_path: Path) -> None:
+    path = repository(tmp_path / "provider", "rp1")
+    foreign = "https://github.com/other/provider.git"
+    canonical = "https://github.com/" + release.REPOSITORIES["rp1"] + ".git"
+    release.git(path, "remote", "set-url", "origin", foreign)
+    release.git(path, "config", f"url.{canonical}.insteadOf", foreign)
+    assert release.git(path, "remote", "get-url", "origin") == canonical
+    with pytest.raises(lc.LifecycleError, match="origin"):
+        release.source(path, "rp1")
+
+
 def test_rp1_plan_refuses_version_other_than_selected_header(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     request = request_for(root / "inputs", "rp1")

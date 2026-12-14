@@ -153,8 +153,13 @@ def source(path: Path, role: str, *, expected_version: str | None = None) -> dic
     )
     remote = git(path, "remote", "get-url", "origin").removesuffix(".git")
     expected = REPOSITORIES[role]
+    allowed = {"https://github.com/" + expected, "git@github.com:" + expected}
+    if role == "rp1":
+        # get-url expands insteadOf and can conceal a retired provider origin.
+        stored = git(path, "config", "--get-all", "remote.origin.url").removesuffix(".git")
+        require(stored in allowed, f"stored provider origin differs from {expected}")
     require(
-        remote in {"https://github.com/" + expected, "git@github.com:" + expected},
+        remote in allowed,
         f"source origin is not the owning repository: {expected}",
     )
     commit = git(path, "rev-parse", "HEAD")
