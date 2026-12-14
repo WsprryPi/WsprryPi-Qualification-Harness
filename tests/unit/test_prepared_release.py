@@ -17,6 +17,35 @@ import pytest
 from wsprrypi_qualification import lifecycle as lc
 from wsprrypi_qualification import prepared_release as release
 
+# The temporary transaction repositories have no imported parents or RP1 source.
+# Substitute only those inputs, preserving the production identity checks.
+real_git = release.git
+
+
+def fixture_git(path, operation, *args):
+    if operation == "merge-base":
+        return "3cbc438324d62d16bf325ea8a39e2f081a43ba7c"
+    if operation == "cat-file" and args[-1].endswith(":include/rp1_gpclk/version.h"):
+        return '#define RP1_GPCLK_MODULE_VERSION "2.0.0-test.1"'
+    if operation == "cat-file" and args[-1].endswith(":release/wsprrypi-consumer-contract.json"):
+        return json.dumps(
+            {
+                "providerRepository": "WsprryPi/RP1-GPCLK-DKMS",
+                "providerRepositoryId": 1334244961,
+                "providerLifecycle": "rp1-gpclk-provider-lifecycle-v1",
+                **{
+                    "runtime" + key.title(): f"rp1-gpclk-runtime-{key}-v1"
+                    for key in ("binding", "readiness", "update")
+                },
+            }
+        )
+    return real_git(path, operation, *args)
+
+
+@pytest.fixture(autouse=True)
+def synthetic_history(monkeypatch):
+    monkeypatch.setattr(release, "git", fixture_git)
+
 
 class Service:
     def __init__(self, directory: Path, *, fail_publish: str = "", fail_accept: str = "") -> None:
@@ -46,7 +75,10 @@ class Service:
                 else None
             ),
             "ci_pico_source": spec.get("pico_source"),
-            "default_rp1_tag": "v1.0.0-test.1",
+            "default_rp1_tag": "v2.0.0-test.1",
+            "default_rp1_commit": release.source(root / "sources/rp1", "rp1")["commit"]
+            if name == "pi"
+            else None,
         }
 
     def inspect_public(self, packet: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -124,7 +156,7 @@ def request_for(root: Path, scope: str = "system") -> dict[str, Any]:
     repos = {
         n: repository(root / (n + " source café with spaces"), n) for n in release.REPOSITORIES
     }
-    version = "1.0.0-test.1"
+    version = "2.0.0-test.1"
     components = {
         "pi": {
             "source": str(repos["pi"]),
@@ -235,6 +267,15 @@ def test_changed_missing_or_substituted_inputs_refuse_before_publication(
     assert sealed["components"]["pico"]["source"] != ""
 
 
+def test_rp1_plan_refuses_version_other_than_selected_header(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    request = request_for(root / "inputs", "rp1")
+    request["components"]["rp1"].update(version="2.0.1", tag="v2.0.1")
+    with pytest.raises(lc.LifecycleError, match="selected source header"):
+        release.plan(request, root / "state")
+    assert not (root / "state").exists()
+
+
 def test_incompatible_dependency_pair_never_becomes_ready(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     request = request_for(root / "inputs")
@@ -323,8 +364,9 @@ def test_real_separate_process_handoff(tmp_path: Path, scope: str) -> None:
         """import json,sys
 from pathlib import Path
 sys.path.insert(0, TESTS)
-from test_prepared_release import Service
+from test_prepared_release import Service, fixture_git
 from wsprrypi_qualification import lifecycle as lc,prepared_release as r
+r.git=fixture_git
 root=Path(sys.argv[1]);service=Service(root/'service');state=root/'state'
 if sys.argv[2]=='prepare':
  p=r.plan(lc.load(root/'request.json'),state);out=r.prepare(p,p['plan_sha256'],service)

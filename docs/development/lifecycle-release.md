@@ -64,7 +64,7 @@ A `pico-migration` request separately requires explicit new-field defaults and n
 
 ## Standalone RP1 and coordinated system requests
 
-Standalone RP1 requests select `scope: rp1`, exact provider source/package/tooling, neutral final state and the native or live check set from `lifecycle_recipes.CHECKS`. Reuse the maintained [`provider lifecycle test`](https://github.com/WsprryPi/RP1-GPIO-CLK-DKMS/blob/devel/tests/check_provider_lifecycle.py), [`native removal test`](https://github.com/WsprryPi/RP1-GPIO-CLK-DKMS/blob/devel/tests/provider_package_removal_linux.py), and provider `tools/run-package-lifecycle.py --help`. The canonical native invocation is:
+Standalone RP1 requests select `scope: rp1`, exact provider source/package/tooling, neutral final state and the native or live check set from `lifecycle_recipes.CHECKS`. Reuse the maintained [`provider lifecycle test`](https://github.com/WsprryPi/RP1-GPCLK-DKMS/blob/devel/tests/check_provider_lifecycle.py), [`native removal test`](https://github.com/WsprryPi/RP1-GPCLK-DKMS/blob/devel/tests/provider_package_removal_linux.py), and provider `tools/run-package-lifecycle.py --help`. The canonical native invocation is:
 
 ```text
 python /absolute/RP1/tools/run-package-lifecycle.py --image VERIFIED_IMAGE --candidate /absolute/verified-candidate --predecessor /absolute/verified-version-fixture --output /new/external/native-result

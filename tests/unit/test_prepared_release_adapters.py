@@ -14,6 +14,77 @@ from wsprrypi_qualification.prepared_release_adapters import CanonicalReleaseAda
 IMAGE = "sha256:" + "a" * 64
 
 
+def test_rp1_history_and_authority(monkeypatch, tmp_path):
+    from wsprrypi_qualification import prepared_release as release
+
+    base = "3cbc438324d62d16bf325ea8a39e2f081a43ba7c"
+    contract = {
+        "providerRepository": "WsprryPi/RP1-GPCLK-DKMS",
+        "providerRepositoryId": 1334244961,
+        "providerLifecycle": "rp1-gpclk-provider-lifecycle-v1",
+        **{
+            "runtime" + k.title(): "rp1-gpclk-runtime-" + k + "-v1"
+            for k in ("update", "binding", "readiness")
+        },
+    }
+    ancestor = base
+    version = "2.0.0-dev.1"
+
+    def git(path, operation, *args):
+        if operation == "merge-base":
+            return ancestor
+        if args[-1].endswith(".h"):
+            return f'#define RP1_GPCLK_MODULE_VERSION "{version}"'
+        return contract if isinstance(contract, str) else json.dumps(contract)
+
+    monkeypatch.setattr(release, "git", git)
+    check = release.validate_rp1_source
+    check(tmp_path, "a" * 40)
+    with pytest.raises(lc.LifecycleError):
+        check(tmp_path, base)
+    ancestor = "b" * 40
+    with pytest.raises(lc.LifecycleError):
+        check(tmp_path, "a" * 40)
+    ancestor = base
+    for invalid in ("1.1.2", "2.0.0-rc.01"):
+        version = invalid
+        with pytest.raises(lc.LifecycleError):
+            check(tmp_path, "a" * 40)
+    version = "2.0.0"
+    valid = contract.copy()
+    contract = '{"providerRepositoryId": 1447332749,' + json.dumps(valid)[1:]
+    with pytest.raises(lc.LifecycleError, match="duplicate"):
+        check(tmp_path, "a" * 40)
+    contract = valid
+    contract["providerRepositoryId"] = 1447332749
+    with pytest.raises(lc.LifecycleError):
+        check(tmp_path, "a" * 40)
+
+
+def test_same_tag_wrong_rp1_commit_is_not_a_prepared_pair():
+    from wsprrypi_qualification import prepared_release as release
+
+    selected = {
+        "pico": {"source": "b" * 40, "version": "1.0.0"},
+        "rp1": {"source": "c" * 40, "version": "2.0.0"},
+    }
+    request = {"pi_dependencies": selected, "pico_selection": "explicit"}
+    packets = {
+        "pi": {
+            "source": "a" * 40,
+            "ci_pico_source": "b" * 40,
+            "default_rp1_tag": "v2.0.0",
+            "default_rp1_commit": "c" * 40,
+        },
+        "pico": {**selected["pico"], "default_selector_required": False},
+        "rp1": {**selected["rp1"], "consumer_source_commit": "a" * 40},
+    }
+    release.check_dependencies(request, packets)
+    packets["pi"]["default_rp1_commit"] = "d" * 40
+    with pytest.raises(lc.LifecycleError):
+        release.check_dependencies(request, packets)
+
+
 class Daemon(CanonicalReleaseAdapter):
     def __init__(self, *, failure: str = "") -> None:
         super().__init__({})

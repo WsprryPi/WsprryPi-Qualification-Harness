@@ -22,7 +22,7 @@ from wsprrypi_qualification import lifecycle as lc
 REPOSITORIES = {
     "pi": "WsprryPi/WsprryPi",
     "pico": "WsprryPi/WsprryPico",
-    "rp1": "WsprryPi/RP1-GPIO-CLK-DKMS",
+    "rp1": "WsprryPi/RP1-GPCLK-DKMS",
 }
 ORDER = ("pico", "rp1", "pi")
 
@@ -74,7 +74,7 @@ def inventory(directory: Path) -> dict[str, dict[str, Any]]:
 def git(path: Path, *args: str) -> str:
     environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.check_output(
-        ["git", "-c", "core.fsmonitor=false", "-C", str(path), *args],
+        ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-C", str(path), *args],
         text=True,
         encoding="utf-8",
         timeout=60,
@@ -82,7 +82,59 @@ def git(path: Path, *args: str) -> str:
     ).strip()
 
 
-def source(path: Path, role: str) -> dict[str, Any]:
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate RP1 provider contract field")
+    return fields
+
+
+def validate_rp1_source(path: Path, commit: str) -> str:
+    base = "3cbc438324d62d16bf325ea8a39e2f081a43ba7c"
+    require(
+        commit != base and git(path, "merge-base", base, commit) == base,
+        "RP1 source requires full post-import ancestry",
+    )
+    contract = json.loads(
+        git(path, "cat-file", "blob", commit + ":release/wsprrypi-consumer-contract.json"),
+        object_pairs_hook=_unique_fields,
+    )
+    require(
+        isinstance(contract, dict)
+        and contract.get("providerRepository") == REPOSITORIES["rp1"]
+        and type(contract.get("providerRepositoryId")) is int
+        and contract["providerRepositoryId"] == 1334244961
+        and contract.get("providerLifecycle") == "rp1-gpclk-provider-lifecycle-v1"
+        and all(
+            contract.get("runtime" + key.title()) == f"rp1-gpclk-runtime-{key}-v1"
+            for key in ("binding", "readiness", "update")
+        ),
+        "RP1 provider contract differs",
+    )
+    header = git(path, "cat-file", "blob", commit + ":include/rp1_gpclk/version.h")
+    versions: list[str] = re.findall(r'^#define RP1_GPCLK_MODULE_VERSION "([^"]+)"$', header, re.M)
+    require(
+        len(versions) == 1
+        and len(versions[0]) <= 48
+        and re.fullmatch(
+            r"(?:[2-9]|[1-9][0-9]+)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+            r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+            versions[0],
+        ),
+        "unsupported RP1 provider product",
+    )
+
+    prerelease = versions[0].split("+", 1)[0].partition("-")[2]
+    require(
+        not any(
+            part.isdigit() and len(part) > 1 and part.startswith("0")
+            for part in prerelease.split(".")
+        ),
+        "invalid RP1 numeric prerelease identifier",
+    )
+    return versions[0]
+
+
+def source(path: Path, role: str, *, expected_version: str | None = None) -> dict[str, Any]:
     require(
         path.is_absolute() and path.resolve() == path and path.is_dir(),
         f"absolute, unsubstituted source root required: {path}",
@@ -105,10 +157,17 @@ def source(path: Path, role: str) -> dict[str, Any]:
         remote in {"https://github.com/" + expected, "git@github.com:" + expected},
         f"source origin is not the owning repository: {expected}",
     )
+    commit = git(path, "rev-parse", "HEAD")
+    if role == "rp1":
+        product = validate_rp1_source(path, commit)
+        require(
+            expected_version is None or product == expected_version,
+            "RP1 version differs from the selected source header",
+        )
     return {
         "path": str(path),
         "repository": expected,
-        "commit": git(path, "rev-parse", "HEAD"),
+        "commit": commit,
         "tree": git(path, "rev-parse", "HEAD^{tree}"),
         "branch": git(path, "branch", "--show-current"),
     }
@@ -117,7 +176,17 @@ def source(path: Path, role: str) -> dict[str, Any]:
 def source_files(path: Path) -> dict[str, str]:
     names = (
         subprocess.check_output(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(path), "ls-files", "--stage", "-z"],
+            [
+                "git",
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(path),
+                "ls-files",
+                "--stage",
+                "-z",
+            ],
             timeout=60,
             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         )
@@ -264,7 +333,7 @@ def plan(request: dict[str, Any], state_root: Path) -> dict[str, Any]:
     sources = {}
     inputs: dict[str, Any] = {}
     for name, spec in components.items():
-        sources[name] = source(Path(spec["source"]), name)
+        sources[name] = source(Path(spec["source"]), name, expected_version=spec["version"])
         for field, role in (("tooling_source", name), ("consumer_source", "pi")):
             if spec.get(field):
                 sources[name + ":" + field] = source(Path(spec[field]), role)
@@ -396,7 +465,8 @@ def check_dependencies(request: dict[str, Any], packets: dict[str, Any]) -> None
         "Pi canonical CI tested another Pico selection",
     )
     require(
-        packets["pi"].get("default_rp1_tag") == "v" + selections["rp1"]["version"],
+        packets["pi"].get("default_rp1_tag") == "v" + selections["rp1"]["version"]
+        and packets["pi"].get("default_rp1_commit") == selections["rp1"]["source"],
         "Pi authoritative RP1 selection differs from the prepared provider",
     )
     require(

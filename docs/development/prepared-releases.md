@@ -4,6 +4,8 @@ The operator goal is to build and test an exact Pi, Pico, RP1 or coordinated Wsp
 
 ## Prepare the inputs
 
+Use a full checkout of `WsprryPi/RP1-GPCLK-DKMS` descended from the integration merge with the matching provider contract and a 2.x or newer product. Historical source, retained packets and qualification evidence cannot be reassigned to the replacement. Coordinated preparation requires a matching verified Pi release pin.
+
 Use clean owning Git worktrees with canonical `origin` URLs. Existing work stays in its original checkout. Resolve the intended versions and exact canonical CI runs first. Pi CI must have tested the selected immutable Pico source in both network and USB management jobs. RP1 CI must include the real native lifecycle job. Missing, failed or skipped required jobs block preparation. The Pico build's optional publisher may be skipped; its verification job must pass.
 
 Pi preparation calls `scripts/container_build.py TARGET OUTPUT --release-version VERSION` for all four supported targets, or revalidates existing exports with `mode: exports`. Each export must retain its executable, build metadata, checksums and immutable `build-image-id.txt`. `mode: packet` additionally retains a pre-existing six-file publication packet and checks it against all four original exports. The owning full ABI checker and actual executable version run in each original build image. The adapter records source/build branch separately from the intended public selector branch.
@@ -63,8 +65,8 @@ components = {
     "rp1": {
         "source": rp1,
         "consumer_source": pi,
-        "version": "1.0.0-rc.3",
-        "tag": "v1.0.0-rc.3",
+        "version": "2.0.0-rc.3",
+        "tag": "v2.0.0-rc.3",
         "publish": True,
         "ci_run": 12347,
         "mode": "candidate",
@@ -90,7 +92,7 @@ for scope in ("pi", "pico", "rp1", "system"):
     (out / (scope + ".json")).write_text(json.dumps(request, indent=2) + "\n")
 ```
 
-For independent Pi publication, change the Pico/RP1 entries to suitable existing releases and their exact source/CI/artifact inputs before planning. Pi's owning `DEFAULT_RELEASE_TAG` must select the prepared RP1 version. There is no automatic dependency edit or substitution. For Pi/system plans selecting a Pico CI stream, `pico_selection` defaults to `default`: the actual branch bookmark must select the frozen firmware, and an unpublished candidate must be able to advance that bookmark before any public effect. A newer or diverged default refuses. Independent Pico and semantic releases default to `explicit`. Set `pico_selection: explicit` only when the consuming operation also pins the selected version; this verifies that explicit version without claiming the branch default selects it. A new combination requires preparation and compatible canonical tests. The request schema is [`prepared-release-request`](../../schemas/prepared-release-request.schema.json). Optional `tools` supplies explicit argument arrays for `git`, `python`, `gh` and `docker`; select a Python environment with the owning validation dependencies installed. Tool executable identities, controller code and source copies are retained. The portable source resolver’s PATH-selected Git is separately pinned from an optional owning-builder Git command. Source freezing uses the maintained process supervisor and retains complete command records.
+For independent Pi publication, change the Pico/RP1 entries to suitable existing releases and their exact source/CI/artifact inputs before planning. The Pi installer must pin the prepared RP1 version and source through `DEFAULT_RELEASE_TAG` and `DEFAULT_RELEASE_COMMIT`. There is no automatic dependency edit or substitution. For Pi/system plans selecting a Pico CI stream, `pico_selection` defaults to `default`: the actual branch bookmark must select the frozen firmware, and an unpublished candidate must be able to advance that bookmark before any public effect. A newer or diverged default refuses. Independent Pico and semantic releases default to `explicit`. Set `pico_selection: explicit` only when the consuming operation also pins the selected version; this verifies that explicit version without claiming the branch default selects it. A new combination requires preparation and compatible canonical tests. The request schema is [`prepared-release-request`](../../schemas/prepared-release-request.schema.json). Optional `tools` supplies explicit argument arrays for `git`, `python`, `gh` and `docker`; select a Python environment with the owning validation dependencies installed. Tool executable identities, controller code and source copies are retained. The portable source resolver’s PATH-selected Git is separately pinned from an optional owning-builder Git command. Source freezing uses the maintained process supervisor and retains complete command records.
 
 ## Worked prepare → exit → publish-later commands
 

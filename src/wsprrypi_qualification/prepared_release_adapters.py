@@ -470,18 +470,22 @@ class CanonicalReleaseAdapter:
                 lc.file_sha(assets / record["name"]) == record["sha256"], "Pi packet bytes changed"
             )
         tree = ast.parse((src / "scripts/rp1_gpclk_dkms_install.py").read_text(encoding="utf-8"))
-        default = next(
-            (
-                n.value.value
+
+        def pin(name: str) -> str | None:
+            values = [
+                n.value
                 for n in tree.body
                 if isinstance(n, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id == "DEFAULT_RELEASE_TAG" for t in n.targets
-                )
-                and isinstance(n.value, ast.Constant)
-            ),
-            None,
-        )
+                and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+            ]
+            require(len(values) == 1 and isinstance(values[0], ast.Constant), "ambiguous RP1 pin")
+            value = values[0]
+            return (
+                value.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                else None
+            )
+
         return {
             "directory": str(assets),
             "validation": {"status": "PASS", "canonical_ci": ci},
@@ -489,7 +493,8 @@ class CanonicalReleaseAdapter:
             "helper_source": str(src),
             "public_branch": spec["public_branch"],
             "ci_pico_source": spec["pico_source"],
-            "default_rp1_tag": default,
+            "default_rp1_tag": pin("DEFAULT_RELEASE_TAG"),
+            "default_rp1_commit": pin("DEFAULT_RELEASE_COMMIT"),
             "provenance_directory": str(builds),
             "build_provenance": inventory(builds),
         }
@@ -497,7 +502,7 @@ class CanonicalReleaseAdapter:
     def rp1(self, spec: dict[str, Any], root: Path, output: Path) -> dict[str, Any]:
         require(spec["mode"] in {"build", "candidate"}, "unknown RP1 preparation mode")
         src, consumer = Path(spec["source"]), Path(spec["consumer_source"])
-        revision = source(src, "rp1")["commit"]
+        revision = source(src, "rp1", expected_version=spec["version"])["commit"]
         work = output / "work"
         work.mkdir(mode=0o777)
         work.chmod(0o777)
@@ -525,7 +530,8 @@ class CanonicalReleaseAdapter:
         candidate = work / "candidate"
         manifest = lc.load(regular(candidate / "rp1-gpclk-dkms-installation-manifest-v1.json"))
         require(
-            manifest["sourceCommit"] == revision
+            manifest["repository"] == REPOSITORIES["rp1"]
+            and manifest["sourceCommit"] == revision
             and manifest["productVersion"] == spec["version"]
             and manifest["releaseTag"] == spec["tag"],
             "RP1 candidate source/version/tag differs",
